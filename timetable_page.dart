@@ -10,24 +10,22 @@ import 'map.dart';
 import 'package:device_calendar/device_calendar.dart';
 import 'package:timezone/timezone.dart' as tz;
 
-const Color pointColor = Color(0xFF6FD0F1);
+const Color pointColor = Color(0xFF38BDF8);
 const Color bgGrey = Color(0xFFF4F6F8);
 const Color cardWhite = Colors.white;
 
-// 공통 컬러 팔레트 통일 (16가지 색상)
+// Cloud Blue palette. Legacy saved colors are mapped for display only.
 const List<Color> kAppPaletteColors = [
-  Color(0xFF6FD0F1), // 하늘색 (제시됨)
-  Color(0xFFE57373), // 파스텔 레드/코랄 (제시됨)
-  Color(0xFF66BB6A), // 파스텔 그린 (제시됨)
-  Color(0xFFFF9500), // 오렌지 (제시됨)
-  Color(0xFF7986CB), // 인디고/블루그레이 (제시됨)
-  Color(0xFF5856D6), // 딥퍼플/블루 (제시됨
-  Color(0xFF4DB6AC), // 파스텔 틸/청록
-  Color(0xFFBA68C8), // 밝은 퍼플/라벤더
-  Color(0xFF81C784), // 연두빛 그린
-  Color(0xFFFF8A65), // 피치/살구색
-  Color(0xFFF06292), // 파스텔 핑크
+  Color(0xFFDCEFFC), Color(0xFFB9E6FC), Color(0xFFD9E7FA),
+  Color(0xFFC7F0EC), Color(0xFFE9F3FC),
 ];
+Color _cottonColor(Color color) {
+  if (kAppPaletteColors.any((c) => c.value == color.value)) return color;
+  const legacy = <int, int>{0xFF91CFF1:0,0xFFEBA8BB:1,0xFFF2D29B:2,0xFFA0D8C5:3,0xFF9DBCE8:4,0xFF38BDF8:0,0xFFE57373:1,0xFF66BB6A:3,
+    0xFFFF9500:2,0xFF7986CB:4,0xFF5856D6:4,0xFF4DB6AC:3,
+    0xFFBA68C8:1,0xFF81C784:3,0xFFFF8A65:2,0xFFF06292:1};
+  return kAppPaletteColors[legacy[color.value] ?? (color.value % kAppPaletteColors.length)];
+}
 
 class TimetablePage extends StatefulWidget {
   const TimetablePage({super.key});
@@ -37,16 +35,21 @@ class TimetablePage extends StatefulWidget {
 }
 
 class _TimetablePageState extends State<TimetablePage>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   int _dataVersion = 0;
   final Map<String, int> _deviceEventColorCache = {};
-  static const Color _mainStayColor = Color(0xFF6FD0F1);
-  static const double _hourHeight = 50.0;
-  static const double _timeColumnWidth = 45.0;
+  static const Color _mainStayColor = Color(0xFF38BDF8);
+  static const double _hourHeight = 52.0;
+  static const double _timeColumnWidth = 42.0;
   static const int _initialPage = 1000;
 
   late PageController _pageController;
-  late ScrollController _verticalScrollController;
+  Timer? _calendarTimer;
+  int _calendarRequest = 0;
+  Future<void> _calendarQueue = Future<void>.value();
+  String? _calendarWarning;
+  final Map<String, Set<String>> _verifiedCalendarsByWeek = {};
+  final Set<String> _startedOccurrences = {};
 
   final FirebaseFirestore _firestore =
       FirebaseFirestore.instance;
@@ -64,8 +67,7 @@ class _TimetablePageState extends State<TimetablePage>
 
   late DateTime _baseMonday;
 
-  DateTime _currentBaseMonday =
-  DateTime.now().subtract(
+  DateTime _currentBaseMonday = DateTime.now().subtract(
     Duration(days: DateTime.now().weekday - 1),
   );
 
@@ -77,9 +79,10 @@ class _TimetablePageState extends State<TimetablePage>
     );
 
     return normalized.subtract(
-      Duration(days: normalized.weekday - 1),
+      Duration(days: normalized.weekday % 7),
     );
   }
+
   List<int> _selectedRepeatDays = []; // 1: 월, 2: 화, ..., 7: 일
   DateTime? _repeatEndDate; // 반복 종료 날짜
 
@@ -97,9 +100,16 @@ class _TimetablePageState extends State<TimetablePage>
   @override
   void initState() {
     super.initState();
-    Timer.periodic(const Duration(minutes: 1), (timer) {
-      if (mounted) _checkAndStartTimer();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    _calendarTimer = Timer.periodic(const Duration(minutes: 1), (timer) {
+      if (mounted) {
+        setState(() {}); // 현재 시간 표시 갱신
+        _checkAndStartTimer();
+      }
     });
+
     uid = FirebaseAuth.instance.currentUser?.uid;
 
     tzdata.initializeTimeZones();
@@ -109,7 +119,7 @@ class _TimetablePageState extends State<TimetablePage>
     _currentBaseMonday = _baseMonday;
 
     _pageController = PageController(initialPage: _initialPage);
-    _verticalScrollController = ScrollController();
+
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadSamsungCalendarEvents(_currentBaseMonday);
@@ -117,11 +127,16 @@ class _TimetablePageState extends State<TimetablePage>
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (uid != null && _deviceCalendarTimed.isEmpty) {
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
       _loadSamsungCalendarEvents(_currentBaseMonday);
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+
   }
 
   /// 제목별로 실제 배정된 색상을 저장
@@ -349,11 +364,14 @@ class _TimetablePageState extends State<TimetablePage>
     return _mainStayColor.value;
   }
 
-  Color _color(dynamic v, [String? title]) => Color(_toColorInt(v, title));
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+
     _pageController.dispose();
-    _verticalScrollController.dispose();
+    _calendarTimer?.cancel();
+    _calendarRequest++;
+
     super.dispose();
   }
 
@@ -484,8 +502,8 @@ class _TimetablePageState extends State<TimetablePage>
       }
 
       final String scheduleId =
-          schedule['calendar_event_id']?.toString() ??
-              schedule['docId']?.toString() ??
+          schedule['docId']?.toString() ??
+              schedule['calendar_event_id']?.toString() ??
               schedule['doc_id']?.toString() ??
               schedule['eventId']?.toString() ??
               schedule['event_id']?.toString() ??
@@ -575,6 +593,7 @@ class _TimetablePageState extends State<TimetablePage>
       debugPrint('longitude : $longitude');
       debugPrint('======================================');
 
+      if (!_startedOccurrences.add(scheduleId)) continue;
       Navigator.push(
         context,
         MaterialPageRoute(
@@ -600,13 +619,51 @@ class _TimetablePageState extends State<TimetablePage>
   void _openScheduleDetail(
       Map<String, dynamic> data,
       ) {
+    final Map<String, dynamic> scheduleData =
+    Map<String, dynamic>.from(data);
+
+    final bool isPlaceCleared =
+        scheduleData['place_cleared'] == true &&
+            (scheduleData['place_name']?.toString().trim() ?? '')
+                .isEmpty;
+
+    if (isPlaceCleared) {
+      scheduleData.addAll({
+        'place_name': '',
+        'placeName': '',
+        'place': '',
+        'location_name': '',
+        'locationName': '',
+        'location': '',
+
+        'place_address': '',
+        'placeAddress': '',
+        'address': '',
+
+        'place_lat': null,
+        'place_lng': null,
+        'placeLat': null,
+        'placeLng': null,
+
+        'latitude': null,
+        'longitude': null,
+        'lat': null,
+        'lng': null,
+
+        'gps_lat': null,
+        'gps_lng': null,
+        'gpsLat': null,
+        'gpsLng': null,
+      });
+    }
+
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) {
         return ScheduleDetailSheet(
-          schedule: data,
+          schedule: scheduleData,
           onUpdated: () async {
             await _loadSamsungCalendarEvents(
               _currentBaseMonday,
@@ -622,7 +679,6 @@ class _TimetablePageState extends State<TimetablePage>
       },
     );
   }
-
 
   Future<void> _showManualTimetableSheet() async {
     final result = await showModalBottomSheet(
@@ -649,180 +705,121 @@ class _TimetablePageState extends State<TimetablePage>
     });
   }
 
-  Future<void> _loadSamsungCalendarEvents(DateTime targetMonday) async {
+
+
+
+  Future<void> _loadSamsungCalendarEvents(DateTime targetMonday) {
+    final request = ++_calendarRequest;
+    final task = _calendarQueue.then((_) async {
+      if (!mounted || request != _calendarRequest) return;
+      await _syncCalendarWeek(targetMonday, request);
+    });
+    _calendarQueue = task;
+    return task;
+  }
+
+  Future<void> _syncCalendarWeek(DateTime weekStart, int request) async {
+    final userId = uid;
+    if (userId == null) return;
+    final weekEnd = weekStart.add(const Duration(days: 7));
+    final allDay = <Map<String, dynamic>>[];
+    final timed = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    var failures = 0;
+    final verified = <String>{};
     try {
       final permission = await _calendarPlugin.requestPermissions();
-      if (!(permission.data ?? false)) return;
-
-      final calendarsResult = await _calendarPlugin.retrieveCalendars();
-      final calendars = calendarsResult.data;
-      if (calendars == null) return;
-
-      final allDay = <Map<String, dynamic>>[];
-      final timed = <Map<String, dynamic>>[];
-
-      final startDate = targetMonday;
-      final endDate = targetMonday.add(const Duration(days: 7));
-
-      // 1. 성능 최적화: 유저의 기존 스케줄 정보를 한 번만 비동기로 가져와 메모리에 맵핑
-      final Map<String, DocumentSnapshot> existingDocsMap = {};
-      if (uid != null) {
-        final existingSnapshots = await _firestore
-            .collection('users')
-            .doc(uid)
-            .collection('schedules')
-            .get();
-
-        for (final doc in existingSnapshots.docs) {
-          final data = doc.data();
-          if (data['calendar_event_id'] != null) {
-            existingDocsMap[data['calendar_event_id'].toString()] = doc;
-          }
-        }
-      }
-
-      final batch = _firestore.batch();
-      bool hasBatchWrites = false;
-
+      if (permission.data != true) throw StateError('캘린더 읽기 권한이 필요합니다.');
+      final result = await _calendarPlugin.retrieveCalendars();
+      final calendars = result.data;
+      if (calendars == null) throw StateError('캘린더 목록을 읽지 못했습니다.');
+      final ref = _firestore.collection('users').doc(userId).collection('schedules');
       for (final calendar in calendars) {
-        final name = (calendar.name ?? "").toLowerCase();
-
-        if (name.contains('holiday') ||
-            name.contains('birthday') ||
-            name.contains('공휴일') ||
-            name.contains('생일') ||
-            name.contains('korea')) {
-          continue;
-        }
-
-        final eventsResult = await _calendarPlugin.retrieveEvents(
-          calendar.id,
-          RetrieveEventsParams(
-            startDate: startDate,
-            endDate: endDate,
-          ),
-        );
-
-        final events = eventsResult.data;
-        if (events == null) continue;
-
-        for (final event in events) {
-          if (event.start == null || event.end == null) continue;
-
-          if (event.start!.isAfter(endDate) ||
-              event.end!.isBefore(startDate)) {
-            continue;
-          }
-
-          final start = _normalizeEventTime(event.start!);
-          final end = _normalizeEventTime(event.end!);
-          final title = (event.title ?? '').trim();
-
-          final lowerTitle = title.toLowerCase();
-
-          if (lowerTitle.contains('공휴일') ||
-              lowerTitle.contains('대체') ||
-              lowerTitle.contains('하지') ||
-              lowerTitle.contains('단오') ||
-              lowerTitle.contains('소서')) {
-            continue;
-          }
-
-          final eventId = event.eventId ?? '';
-          final dateStr = _dateStr(start);
-          final startTime = "${_p(start.hour)}:${_p(start.minute)}";
-          final endTime = "${_p(end.hour)}:${_p(end.minute)}";
-          final durationMinutes = end.difference(start).inMinutes;
-
-          if (event.allDay == true) {
-            allDay.add({
-              'calendar_event_id': eventId,
-              'calendar_id': calendar.id,
-              'is_device_calendar': true,
-              'title': title,
-              'start': start,
-              'end': end,
-              'startIndex': start.difference(targetMonday).inDays.clamp(0, 6),
-              'endIndex': end.difference(targetMonday).inDays.clamp(0, 6),
-            });
-          } else {
-            if (uid != null && eventId.isNotEmpty) {
-              final docRef = _firestore
-                  .collection('users')
-                  .doc(uid)
-                  .collection('schedules')
-                  .doc(eventId);
-
-              final existingDoc = existingDocsMap[eventId];
-
-              if (existingDoc == null || !existingDoc.exists) {
-                // 최초 등록일 때만 삼성 캘린더의 장소를 저장 (Batch 처리)
-                batch.set(docRef, {
-                  'title': title,
-                  'subject': '',
-                  'place_name': event.location ?? '',
-                  'place_address': '',
-                  'place_distance': null,
-                  'target_minutes': durationMinutes > 0 ? durationMinutes : 60,
-                  'start_datetime': '$dateStr $startTime:00',
-                  'end_datetime': '$dateStr $endTime:00',
-                  'force': false,
-                  'place_lat': null,
-                  'place_lng': null,
-                  'calendar_event_id': eventId,
-                  'calendar_id': calendar.id,
-                  'is_calendar_sync': true,
-                });
-                hasBatchWrites = true;
-              } else {
-                // 이미 DB에 존재하는 일정은 장소를 덮어쓰지 않음 (Batch 처리)
-                batch.set(docRef, {
-                  'title': title,
-                  'target_minutes': durationMinutes > 0 ? durationMinutes : 60,
-                  'start_datetime': '$dateStr $startTime:00',
-                  'end_datetime': '$dateStr $endTime:00',
-                  'calendar_event_id': eventId,
-                  'calendar_id': calendar.id,
-                  'is_calendar_sync': true,
-                }, SetOptions(merge: true));
-                hasBatchWrites = true;
-              }
-            }
-
-            timed.add({
-              'calendar_event_id': eventId,
-              'calendar_id': calendar.id,
-              'is_device_calendar': true,
-              'title': title,
-              'dateStr': dateStr,
-              'starttime': startTime,
-              'endtime': endTime,
-              'duration_minutes': durationMinutes > 0 ? durationMinutes : 60,
+        final cid = calendar.id?.toString() ?? '';
+        if (cid.isEmpty) continue;
+        try {
+          final response = await _calendarPlugin.retrieveEvents(calendar.id,
+              RetrieveEventsParams(startDate: weekStart.subtract(const Duration(days: 2)),
+                  endDate: weekEnd.add(const Duration(days: 2))));
+          if (response.data == null || !response.isSuccess) { failures++; continue; }
+          verified.add(cid);
+          for (final event in response.data!) {
+            if (event.start == null) continue;
+            final rawStart = event.start!;
+            final rawEnd = event.end;
+            final isAllDay = event.allDay == true;
+            DateTime dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
+            final start = isAllDay ? dateOnly(rawStart) : _normalizeEventTime(rawStart);
+            var end = rawEnd == null ? start.add(Duration(minutes: isAllDay ? 1440 : 1)) :
+            (isAllDay ? dateOnly(rawEnd) : _normalizeEventTime(rawEnd));
+            if (!end.isAfter(start)) end = start.add(Duration(minutes: isAllDay ? 1440 : 1));
+            if (!start.isBefore(weekEnd) || !end.isAfter(weekStart)) continue;
+            final eid = event.eventId?.toString() ?? '';
+            final title = (event.title ?? '').trim();
+            final key = '${Uri.encodeComponent(cid)}_${Uri.encodeComponent(eid.isEmpty ? title : eid)}_${start.millisecondsSinceEpoch}';
+            if (!seen.add(key)) continue;
+            final id = 'cal_$key';
+            final data = <String, dynamic>{
+              'docId': id, 'calendar_id': cid, 'calendar_event_id': eid,
+              'calendar_occurrence_key': key, 'is_calendar_sync': true,
+              'is_device_calendar': true, 'is_all_day': isAllDay,
+              'title': title.isEmpty ? '제목 없음' : title,
               'location_name': event.location ?? '',
-            });
+              'dateStr': _dateStr(start), 'starttime': DateFormat('HH:mm').format(start),
+              'endtime': DateFormat('HH:mm').format(end),
+              'start_datetime': DateFormat('yyyy-MM-dd HH:mm:ss').format(start),
+              'end_datetime': DateFormat('yyyy-MM-dd HH:mm:ss').format(end),
+              'target_minutes': math.max(1, end.difference(start).inMinutes),
+              'duration_minutes': math.max(1, end.difference(start).inMinutes),
+              'start': start, 'end': end,
+            };
+            if (isAllDay) { allDay.add(data); } else { timed.add(data); }
+          }
+        } catch (e) { failures++; debugPrint('캘린더 $cid 조회 실패: $e'); }
+      }
+      if (!mounted || request != _calendarRequest) return;
+      setState(() {
+        _verifiedCalendarsByWeek[_dateStr(weekStart)] = verified;
+        _deviceCalendarAllDay..clear()..addAll(allDay);
+        _deviceCalendarTimed..clear()..addAll(timed);
+        _calendarWarning = failures > 0 ? '일부 캘린더 조회 실패 ($failures개)' : null;
+        _dataVersion++;
+      });
+      // 화면 표시와 Firebase 저장을 분리한다. 조회 실패 시 기존 문서는 보존한다.
+      final existing = await ref.get();
+      final old = {for (final d in existing.docs) d.id: d.data()};
+      var batch = _firestore.batch();
+      var count = 0;
+      Future<void> flush() async {
+        if (count == 0) return;
+        await batch.commit(); batch = _firestore.batch(); count = 0;
+      }
+      for (final event in [...allDay, ...timed]) {
+        if (!mounted || request != _calendarRequest) return;
+        final id = event['docId'] as String;
+        final data = Map<String, dynamic>.from(event)..remove('docId')..remove('start')..remove('end');
+        final previous = old[id];
+        if (previous == null) {
+          // 기존 단일 ID 문서의 사용자 지정 장소/설정은 같은 날짜에만 승계.
+          for (final entry in old.entries) {
+            final v = entry.value;
+            if (v['is_calendar_sync'] == true && v['calendar_id'] == data['calendar_id'] &&
+                v['calendar_event_id'] == data['calendar_event_id'] && v['dateStr'] == data['dateStr']) {
+              for (final field in ['place_name','place_address','place_lat','place_lng','latitude','longitude','force','is_forced_mode','is_alarm_enabled','ui_color']) {
+                if (v.containsKey(field)) data[field] = v[field];
+              }
+              break;
+            }
           }
         }
+        batch.set(ref.doc(id), data, SetOptions(merge: true));
+        if (++count >= 400) await flush();
       }
-
-      // 2. 누적된 데이터 일괄 커밋으로 로딩 속도 단축
-      if (hasBatchWrites) {
-        await batch.commit();
-      }
-
-      if (!mounted) return;
-
-      setState(() {
-        _deviceCalendarAllDay
-          ..clear()
-          ..addAll(allDay);
-
-        _deviceCalendarTimed
-          ..clear()
-          ..addAll(timed);
-      });
-    } catch (e, stackTrace) {
-      debugPrint("캘린더 오류: $e");
-      debugPrint("$stackTrace");
+      // 이전 방식의 문서는 자동 삭제하지 않는다. 화면에서만 중복을 제거한다.
+      await flush();
+    } catch (e) {
+      debugPrint('캘린더 동기화 실패: $e');
+      if (mounted && request == _calendarRequest) setState(() { _calendarWarning = '캘린더 동기화 실패: $e'; });
     }
   }
 
@@ -830,63 +827,143 @@ class _TimetablePageState extends State<TimetablePage>
   Widget build(BuildContext context) {
     if (uid == null) {
       return const Scaffold(
-        body: Center(
-          child: Text("로그인 필요"),
-        ),
+        body: Center(child: Text('로그인 필요')),
       );
     }
 
-    final bool isDark =
+    final dark =
         Theme.of(context).brightness == Brightness.dark;
 
-    final Color backgroundColor =
-    isDark ? const Color(0xFF121212) : Colors.white;
+    final ink =
+    dark ? Colors.white : const Color(0xFF203448);
 
-    final Color appBarColor =
-    isDark ? const Color(0xFF1E1E1E) : Colors.white;
+    final surface =
+    dark ? const Color(0xFF121212) : Colors.white;
 
-    final Color primaryTextColor =
-    isDark ? Colors.white : Colors.black;
+    final end = _currentBaseMonday.add(
+      const Duration(days: 6),
+    );
 
     return Scaffold(
-      backgroundColor: backgroundColor,
+      backgroundColor: surface,
+
       appBar: AppBar(
-        backgroundColor: appBarColor,
+        backgroundColor: surface,
+        foregroundColor: ink,
         elevation: 0,
-        title: Text(
-          DateFormat('yyyy년 MM월').format(_currentBaseMonday),
+        surfaceTintColor: Colors.transparent,
+        centerTitle: true,
+
+        title: const Text(
+          'STAY',
           style: TextStyle(
-            color: primaryTextColor,
-            fontWeight: FontWeight.bold,
+            color: _mainStayColor,
+            fontSize: 28,
+            fontWeight: FontWeight.w800,
           ),
+        ),
+
+        leading: IconButton(
+          tooltip: '이번 주로 이동',
+          icon: const Icon(Icons.calendar_month_outlined),
+          onPressed: _jumpCloudToday,
         ),
         actions: [
           IconButton(
-            icon: const Icon(
-              Icons.add,
-              color: _mainStayColor,
-            ),
-            onPressed: _showManualTimetableSheet,
+            tooltip: '캘린더 동기화',
+            icon: const Icon(Icons.sync_rounded),
+            onPressed: () =>
+                _loadSamsungCalendarEvents(
+                  _currentBaseMonday,
+                ),
           ),
         ],
       ),
+
+      floatingActionButton: FloatingActionButton(
+        heroTag: 'stay_timetable_add',
+        backgroundColor: _mainStayColor,
+        foregroundColor: Colors.white,
+        tooltip: '새 일정',
+        elevation: 2,
+        shape: const CircleBorder(),
+        onPressed: _showManualTimetableSheet,
+        child: const Icon(Icons.add_rounded),
+      ),
+
       body: Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 12),
+            child: Row(
+              children: [
+                Expanded(child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(DateFormat('M월').format(end),
+                        style: TextStyle(color: ink, fontSize: 24, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 4),
+                    Text('${DateFormat('MM.dd').format(_currentBaseMonday)} – ${DateFormat('MM.dd').format(end)}',
+                        style: TextStyle(color: dark ? Colors.white70 : const Color(0xFF8B9BAA), fontSize: 12)),
+                  ],
+                )),
+                IconButton(tooltip: '이전 주', icon: const Icon(Icons.chevron_left_rounded),
+                    color: ink, onPressed: () => _moveCloudWeek(-1)),
+                TextButton(
+                  onPressed: _jumpCloudToday,
+                  style: TextButton.styleFrom(
+                    backgroundColor: dark ? const Color(0xFF283747) : const Color(0xFFEAF0F5),
+                    foregroundColor: ink,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  child: const Text('오늘', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                ),
+                IconButton(tooltip: '다음 주', icon: const Icon(Icons.chevron_right_rounded),
+                    color: ink, onPressed: () => _moveCloudWeek(1)),
+              ],
+            ),
+          ),
+
+          if (_calendarWarning != null)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text(
+                _calendarWarning!,
+                style: const TextStyle(
+                  color: Colors.orange,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+
           _buildWeekdayHeader(),
+
+          Divider(
+            height: 1,
+            color: dark
+                ? const Color(0xFF334155)
+                : const Color(0xFFEAF0F5),
+          ),
+
           Expanded(
             child: PageView.builder(
               controller: _pageController,
+
               onPageChanged: (idx) {
-                final newMonday = _getDateFromIdx(idx);
+                final week = _getDateFromIdx(idx);
 
                 setState(() {
-                  _currentBaseMonday = newMonday;
+                  _currentBaseMonday = week;
                 });
 
-                _loadSamsungCalendarEvents(newMonday);
+                _loadSamsungCalendarEvents(week);
               },
-              itemBuilder: (_, idx) =>
-                  _buildGridScroll(_getDateFromIdx(idx)),
+
+              itemBuilder: (_, idx) {
+                return _buildGridScroll(
+                  _getDateFromIdx(idx),
+                );
+              },
             ),
           ),
         ],
@@ -894,124 +971,102 @@ class _TimetablePageState extends State<TimetablePage>
     );
   }
 
+  void _moveCloudWeek(int offset) {
+    if (!_pageController.hasClients) return;
+    final page = (_pageController.page ?? _initialPage.toDouble()).round() + offset;
+    if (page < 0) return;
+    _pageController.animateToPage(page, duration: const Duration(milliseconds: 220), curve: Curves.easeOut);
+  }
+
+  void _jumpCloudToday() {
+    if (!_pageController.hasClients) return;
+    final week = _getWeekStart(DateTime.now());
+    final target = _initialPage + week.difference(_baseMonday).inDays ~/ 7;
+    if (target < 0) return;
+    if ((_pageController.page ?? -1).round() == target) {
+      _loadSamsungCalendarEvents(week);
+    } else {
+      _pageController.jumpToPage(target);
+    }
+  }
+
   Widget _buildWeekdayHeader() {
-    final bool isDark =
+    final dark =
         Theme.of(context).brightness == Brightness.dark;
 
-    final Color normalTextColor =
-    isDark ? Colors.white70 : Colors.black54;
+    final today = _dateStr(DateTime.now());
 
-    final Color dateTextColor =
-    isDark ? Colors.white : Colors.black;
+    const labels = [
+      '일', '월', '화', '수', '목', '금', '토'
+    ];
 
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 20),
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
       child: Row(
         children: [
-          const SizedBox(
-            width: _timeColumnWidth,
-          ),
-          ...List.generate(
-            7,
-                (i) {
-              final day =
-              _currentBaseMonday.add(
-                Duration(days: i),
-              );
+          const SizedBox(width: _timeColumnWidth),
 
-              final labels = [
-                '일',
-                '월',
-                '화',
-                '수',
-                '목',
-                '금',
-                '토',
-              ];
+          ...List.generate(7, (i) {
+            final day = _currentBaseMonday.add(
+              Duration(days: i),
+            );
 
-              Color textColor = normalTextColor;
+            final selected = _dateStr(day) == today;
 
-              if (i == 0) {
-                textColor = Colors.red;
-              } else if (i == 6) {
-                textColor = Colors.blue;
-              }
+            final color = i == 0
+                ? const Color(0xFFE57373)
+                : i == 6
+                ? const Color(0xFF38BDF8)
+                : dark
+                ? Colors.white70
+                : const Color(0xFF8B9BAA);
 
-              return Expanded(
-                child: Column(
-                  children: [
-                    Text(
-                      labels[i],
+            return Expanded(
+              child: Column(
+                children: [
+                  Text(
+                    labels[i],
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+
+                  const SizedBox(height: 5),
+
+                  Container(
+                    width: 30,
+                    height: 30,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? _mainStayColor
+                          : Colors.transparent,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(
+                      '${day.day}',
                       style: TextStyle(
-                        fontSize: 12,
-                        color: textColor,
-                        fontWeight: FontWeight.w800,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: selected
+                            ? Colors.white
+                            : dark
+                            ? Colors.white
+                            : const Color(0xFF203448),
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    Text(
-                      "${day.day}",
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: dateTextColor,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
+                  ),
+                ],
+              ),
+            );
+          }),
         ],
       ),
     );
   }
 
-
-  Widget _buildRepeatSummary() {
-    final bool isDark =
-        Theme.of(context).brightness == Brightness.dark;
-
-    final Color textColor =
-    isDark ? Colors.white : Colors.black87;
-
-    if (_selectedRepeatDays.isEmpty) {
-      return Text(
-        '반복',
-        style: TextStyle(
-          fontSize: 16,
-          color: textColor,
-          fontWeight: FontWeight.w500,
-        ),
-      );
-    }
-
-    const List<String> days = [
-      '월',
-      '화',
-      '수',
-      '목',
-      '금',
-      '토',
-      '일',
-    ];
-
-    final String dayText = _selectedRepeatDays
-        .map((day) => days[day - 1])
-        .join(', ');
-
-    final String endText = _repeatEndDate == null
-        ? ''
-        : ' ~ ${DateFormat('M월 d일').format(_repeatEndDate!)}';
-
-    return Text(
-      '매주 $dayText$endText',
-      style: const TextStyle(
-        fontSize: 16,
-        color: _mainStayColor,
-        fontWeight: FontWeight.w500,
-      ),
-    );
-  }
 
   Widget _buildGridScroll(DateTime monday) {
     return StreamBuilder<QuerySnapshot>(
@@ -1021,128 +1076,81 @@ class _TimetablePageState extends State<TimetablePage>
           .collection('schedules')
           .snapshots(),
       builder: (context, snapshot) {
-        final List<Map<String, dynamic>> dbSchedules = [];
-
-        if (snapshot.hasData) {
-          final List<String> allTitles = snapshot.data!.docs
-              .map((doc) => (doc.data() as Map<String, dynamic>)['title']?.toString().trim() ?? '')
-              .where((t) => t.isNotEmpty)
-              .toList();
-
-          for (final doc in snapshot.data!.docs) {
-            final data = doc.data() as Map<String, dynamic>;
-
-            String dateStr = '';
-            String startTime = '09:00';
-            String endTime = '10:00';
-
-            if (data['start_datetime'] is Timestamp) {
-              final DateTime startDt = (data['start_datetime'] as Timestamp).toDate();
-              final DateTime endDt = (data['end_datetime'] as Timestamp).toDate();
-              dateStr = DateFormat('yyyy-MM-dd').format(startDt);
-              startTime = DateFormat('HH:mm').format(startDt);
-              endTime = DateFormat('HH:mm').format(endDt);
-            } else if (data['start_datetime'] is String) {
-              final startDtStr = data['start_datetime'].toString();
-              final endDtStr = data['end_datetime']?.toString() ?? '';
-              dateStr = startDtStr.isNotEmpty ? startDtStr.split(' ')[0] : '';
-              startTime = startDtStr.contains(' ') ? startDtStr.split(' ')[1].substring(0, 5) : '09:00';
-              endTime = endDtStr.contains(' ') ? endDtStr.split(' ')[1].substring(0, 5) : '10:00';
-            } else if (data['dateStr'] != null) {
-              dateStr = data['dateStr'];
-              startTime = data['starttime'] ?? '09:00';
-              endTime = data['endtime'] ?? '10:00';
-            }
-
-            int durationMinutes = data['target_minutes'] ?? 60;
-            if (durationMinutes < 30) {
-              durationMinutes = 30;
-            }
-
-            final title = data['title'] ?? '';
-            final rawColor = data['color'] ?? data['ui_color'] ?? data['calendar_color'];
-
-            // 유사한 제목은 같은 색상, 다른 일정은 겹치지 않게 팔레트 분산 적용
-            final resolvedColor = _toColorInt(rawColor, title, allTitles);
-
-            dbSchedules.add({
-              ...data,
-              'docId': doc.id,
-              'dateStr': dateStr,
-              'starttime': startTime,
-              'endtime': endTime,
-              'duration_minutes': durationMinutes,
-              'ui_color': resolvedColor,
-              'is_device_calendar': data['is_calendar_sync'] == true && data['calendar_event_id'] != null,
+        final weekEnd = monday.add(const Duration(days: 7));
+        final live = [..._deviceCalendarTimed, ..._deviceCalendarAllDay];
+        final db = <Map<String, dynamic>>[];
+        for (final doc in snapshot.data?.docs ?? <QueryDocumentSnapshot>[]) {
+          final raw = doc.data();
+          if (raw is! Map<String, dynamic>) continue;
+          final data = <String, dynamic>{...raw, 'docId': doc.id};
+          final date = data['dateStr']?.toString() ?? '';
+          final start = _parseScheduleDateTimeForRoot(data['start_datetime'] ?? data['starttime'], date);
+          if (start == null) continue;
+          var end = _parseScheduleDateTimeForRoot(data['end_datetime'] ?? data['endtime'], date);
+          if (end == null || !end.isAfter(start)) {
+            end = start.add(Duration(minutes: math.max(1, int.tryParse('${data['target_minutes']}') ?? 60)));
+          }
+          data['start'] = start; data['end'] = end;
+          db.add(data);
+        }
+        final merged = <Map<String, dynamic>>[];
+        final used = <String>{};
+        for (final event in live) {
+          final id = event['docId'].toString();
+          final matches = db.where((d) => d['docId'] == id ||
+              (d['is_calendar_sync'] == true && d['calendar_id'] == event['calendar_id'] &&
+                  d['calendar_event_id'] == event['calendar_event_id'] && d['dateStr'] == event['dateStr'] && d['starttime'] == event['starttime'])).toList();
+          used.addAll(matches.map((d) => d['docId'].toString()));
+          final exact = matches.where((d) => d['docId'] == id).toList();
+          merged.add({... (exact.isNotEmpty ? exact.first : matches.isNotEmpty ? matches.first : <String, dynamic>{}), ...event});
+        }
+        merged.addAll(db.where((d) => !used.contains(d['docId'].toString()) &&
+            !(d['is_calendar_sync'] == true && (_verifiedCalendarsByWeek[_dateStr(monday)]?.contains(d['calendar_id']?.toString()) ?? false) && _dateStr(_currentBaseMonday) == _dateStr(monday))));
+        final allDay = <Map<String, dynamic>>[];
+        final mergedSchedules = <Map<String, dynamic>>[];
+        for (final data in merged) {
+          final start = data['start'] as DateTime;
+          final end = data['end'] as DateTime;
+          if (!start.isBefore(weekEnd) || !end.isAfter(monday)) continue;
+          if (data['is_all_day'] == true) { allDay.add(data); continue; }
+          for (var i = 0; i < 7; i++) {
+            final day = monday.add(Duration(days: i));
+            final next = day.add(const Duration(days: 1));
+            final a = start.isBefore(day) ? day : start;
+            final b = end.isAfter(next) ? next : end;
+            if (!b.isAfter(a)) continue;
+            mergedSchedules.add({...data, 'dateStr': _dateStr(day),
+              'starttime': DateFormat('HH:mm').format(a),
+              'endtime': b == next ? '24:00' : DateFormat('HH:mm').format(b),
+              'duration_minutes': math.max(1, b.difference(a).inMinutes),
+              'ui_color': _toColorInt(data['ui_color'], data['title']?.toString()),
             });
           }
         }
-
-        final weekDates = List.generate(7, (i) => _dateStr(monday.add(Duration(days: i))));
-        final filteredDbSchedules = dbSchedules.where((s) => weekDates.contains(s['dateStr'])).toList();
-
-        final List<String> timedTitles = [
-          ...filteredDbSchedules.map((e) => e['title']?.toString() ?? ''),
-          ..._deviceCalendarTimed.map((e) => e['title']?.toString() ?? ''),
-        ].where((t) => t.isNotEmpty).toList();
-
-        final processedDeviceCalendar = _deviceCalendarTimed.map((evt) {
-          int duration = evt['duration_minutes'] ?? 60;
-          if (duration < 30) {
-            duration = 30;
-          }
-
-          final title = evt['title'] ?? '';
-          final deviceColor = _toColorInt(evt['color'] ?? evt['ui_color'] ?? evt['calendar_color'], title, timedTitles);
-
-          return {
-            ...evt,
-            'duration_minutes': duration,
-            'ui_color': deviceColor,
-          };
-        }).toList();
-
-        final dbCalendarEventIds = filteredDbSchedules
-            .where((e) => e['calendar_event_id'] != null && e['calendar_event_id'].toString().isNotEmpty)
-            .map((e) => e['calendar_event_id'].toString())
-            .toSet();
-
-        final dbKeys = filteredDbSchedules
-            .map((e) => "${e['dateStr']}_${e['starttime']}_${e['title']}")
-            .toSet();
-
-        final List<Map<String, dynamic>> mergedSchedules = [
-          ...filteredDbSchedules,
-          ...processedDeviceCalendar.where((deviceEvt) {
-            final devId = deviceEvt['calendar_event_id']?.toString() ?? '';
-            final devKey = "${deviceEvt['dateStr']}_${deviceEvt['starttime']}_${deviceEvt['title']}";
-
-            if (devId.isNotEmpty && dbCalendarEventIds.contains(devId)) return false;
-            if (dbKeys.contains(devKey)) return false;
-            return true;
-          }),
-        ];
-
-        final contentHeight = 27 * _hourHeight;
+        final contentHeight = 24 * _hourHeight;
 
         return SingleChildScrollView(
-          controller: _verticalScrollController,
+
           physics: const BouncingScrollPhysics(),
           child: Column(
             children: [
-              _buildAllDayWeeklyBar(monday),
+              _buildAllDayWeeklyBar(monday, allDay),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _buildTimelineGuide(),
                   ...List.generate(7, (i) {
-                    final targetDate = _dateStr(monday.add(Duration(days: i)));
-                    final dayDocs = mergedSchedules.where((d) => d['dateStr'] == targetDate).toList();
+                    final targetDate =
+                    _dateStr(monday.add(Duration(days: i)));
+
+                    final dayDocs = mergedSchedules
+                        .where((d) => d['dateStr'] == targetDate)
+                        .toList();
 
                     return Expanded(
                       child: SizedBox(
                         height: contentHeight,
-                        child: _buildDayStack(dayDocs),
+                        child: _buildDayStack(dayDocs, monday.add(Duration(days: i))),
                       ),
                     );
                   }),
@@ -1154,70 +1162,128 @@ class _TimetablePageState extends State<TimetablePage>
       },
     );
   }
-
+  // Allocate lanes independently for each connected overlap group.
   List<Map<String, dynamic>> _layoutDayEvents(List<Map<String, dynamic>> events) {
-    final sorted = [...events]..sort((a, b) {
-      final aStart = (a['starttime'] ?? "00:00").split(':');
-      final bStart = (b['starttime'] ?? "00:00").split(':');
-      final aMin = int.parse(aStart[0]) * 60 + int.parse(aStart[1]);
-      final bMin = int.parse(bStart[0]) * 60 + int.parse(bStart[1]);
-      return aMin.compareTo(bMin);
-    });
-
-    final List<List<Map<String, dynamic>>> lanes = [];
-
-    for (final e in sorted) {
-      final start = (e['starttime'] ?? "00:00").split(':');
-      final end = (e['endtime'] ?? "00:00").split(':');
-      final s = int.parse(start[0]) * 60 + int.parse(start[1]);
-      final eMin = int.parse(end[0]) * 60 + int.parse(end[1]);
-
-      bool placed = false;
-      for (int i = 0; i < lanes.length; i++) {
-        bool conflict = lanes[i].any((x) {
-          final xs = (x['starttime'] ?? "00:00").split(':');
-          final xe = (x['endtime'] ?? "00:00").split(':');
-          final xsMin = int.parse(xs[0]) * 60 + int.parse(xs[1]);
-          final xeMin = int.parse(xe[0]) * 60 + int.parse(xe[1]);
-          return !((eMin <= xsMin) || (s >= xeMin));
-        });
-
-        if (!conflict) {
-          lanes[i].add(e);
-          e['lane'] = i;
-          placed = true;
-          break;
-        }
-      }
-
-      if (!placed) {
-        lanes.add([e]);
-        e['lane'] = lanes.length - 1;
-      }
+    int minute(dynamic value) {
+      final parts = value.toString().split(':');
+      return (int.tryParse(parts.first) ?? 0) * 60 +
+          (parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0);
     }
+    final sorted = events.map((e) => <String, dynamic>{...e,
+      'layoutStart': minute(e['starttime']),
+      'layoutEnd': math.max(minute(e['starttime']) + 1, minute(e['endtime'])),
+    }).toList()..sort((a,b) => (a['layoutStart'] as int).compareTo(b['layoutStart'] as int));
+    final group = <Map<String, dynamic>>[];
+    final ends = <int>[];
+    int groupEnd = -1;
+    void finishGroup() {
+      for (final e in group) {
+        e['laneCount'] = ends.length;
+        int span = 1;
+        for (int lane = (e['lane'] as int) + 1; lane < ends.length; lane++) {
+          if (group.any((other) => other['lane'] == lane &&
+              (other['layoutStart'] as int) < (e['layoutEnd'] as int) &&
+              (other['layoutEnd'] as int) > (e['layoutStart'] as int))) break;
+          span++;
+        }
+        e['laneSpan'] = span;
+      }
+      group.clear(); ends.clear();
+    }
+    for (final e in sorted) {
+      final start = e['layoutStart'] as int;
+      final end = e['layoutEnd'] as int;
+      if (group.isNotEmpty && start >= groupEnd) { finishGroup(); groupEnd = -1; }
+      int lane = ends.indexWhere((v) => v <= start);
+      if (lane < 0) { lane = ends.length; ends.add(end); } else { ends[lane] = end; }
+      e['lane'] = lane;
+      group.add(e);
+      groupEnd = math.max(groupEnd, end);
+    }
+    finishGroup();
     return sorted;
   }
 
-  List<Map<String, dynamic>> _layoutAllDayEvents(List<Map<String, dynamic>> events, DateTime monday) {
+  List<Map<String, dynamic>> _layoutAllDayEvents(
+      List<Map<String, dynamic>> events,
+      DateTime monday,
+      ) {
     final List<Map<String, dynamic>> normalized = [];
+
+    final weekStart = DateTime(
+      monday.year,
+      monday.month,
+      monday.day,
+    );
 
     for (final e in events) {
       final DateTime start = e['start'];
       final DateTime end = e['end'];
-      int startOffset = start.difference(monday).inDays.clamp(0, 6);
-      int endOffset = end.difference(monday).inDays.clamp(0, 6);
-      normalized.add({...e, 'startIndex': startOffset, 'endIndex': endOffset});
+
+      // 시간 정보를 제거하고 날짜만 비교
+      final startDate = DateTime(
+        start.year,
+        start.month,
+        start.day,
+      );
+
+      final endDate = DateTime(
+        end.year,
+        end.month,
+        end.day,
+      );
+
+      // 삼성 캘린더 종일 일정의 종료일은 다음 날 00:00으로 전달됨
+      final bool endIsMidnight =
+          end.hour == 0 &&
+              end.minute == 0 &&
+              end.second == 0;
+
+      final lastDate = endIsMidnight &&
+          endDate.isAfter(startDate)
+          ? endDate.subtract(const Duration(days: 1))
+          : endDate;
+
+      // 현재 주에 해당하는 날짜로 제한
+      final weekEnd = weekStart.add(const Duration(days: 6));
+
+      if (lastDate.isBefore(weekStart) ||
+          startDate.isAfter(weekEnd)) {
+        continue;
+      }
+
+      final visibleStart =
+      startDate.isBefore(weekStart) ? weekStart : startDate;
+
+      final visibleEnd =
+      lastDate.isAfter(weekEnd) ? weekEnd : lastDate;
+
+      final int startOffset =
+          visibleStart.difference(weekStart).inDays;
+
+      final int endOffset =
+          visibleEnd.difference(weekStart).inDays;
+
+      normalized.add({
+        ...e,
+        'startIndex': startOffset.clamp(0, 6),
+        'endIndex': endOffset.clamp(0, 6),
+      });
     }
 
-    normalized.sort((a, b) => a['startIndex'].compareTo(b['startIndex']));
+    normalized.sort(
+          (a, b) => a['startIndex'].compareTo(b['startIndex']),
+    );
+
     final List<List<Map<String, dynamic>>> lanes = [];
 
     for (final event in normalized) {
       bool placed = false;
+
       for (int i = 0; i < lanes.length; i++) {
-        bool conflict = lanes[i].any((existing) =>
-        !(event['endIndex'] < existing['startIndex'] || event['startIndex'] > existing['endIndex'])
-        );
+        final bool conflict = lanes[i].any((existing) =>
+        !(event['endIndex'] < existing['startIndex'] ||
+            event['startIndex'] > existing['endIndex']));
 
         if (!conflict) {
           event['lane'] = i;
@@ -1226,16 +1292,18 @@ class _TimetablePageState extends State<TimetablePage>
           break;
         }
       }
+
       if (!placed) {
         event['lane'] = lanes.length;
         lanes.add([event]);
       }
     }
+
     return normalized;
   }
 
   Widget _buildAllDayWeeklyBar(
-      DateTime monday,
+      DateTime monday, List<Map<String, dynamic>> allDay,
       ) {
     final bool isDark =
         Theme.of(context).brightness == Brightness.dark;
@@ -1255,7 +1323,7 @@ class _TimetablePageState extends State<TimetablePage>
 
         final layout =
         _layoutAllDayEvents(
-          _deviceCalendarAllDay,
+          allDay,
           monday,
         );
 
@@ -1322,8 +1390,7 @@ class _TimetablePageState extends State<TimetablePage>
                       child: Container(
                         decoration:
                         BoxDecoration(
-                          color: Color(colorVal)
-                              .withOpacity(0.9),
+                          color: _cottonColor(Color(colorVal)),
                           borderRadius:
                           BorderRadius.circular(
                             4,
@@ -1338,13 +1405,13 @@ class _TimetablePageState extends State<TimetablePage>
                         Alignment.topLeft,
                         child: Text(
                           title,
-                          maxLines: 3,
+                          maxLines: 1,
                           overflow:
-                          TextOverflow.visible,
+                          TextOverflow.ellipsis,
                           style:
                           const TextStyle(
                             fontSize: 10,
-                            color: Colors.white,
+                            color: Color(0xFF294454),
                             fontWeight:
                             FontWeight.bold,
                             height: 1.1,
@@ -1366,7 +1433,7 @@ class _TimetablePageState extends State<TimetablePage>
         Theme.of(context).brightness == Brightness.dark;
 
     final Color timeTextColor =
-    isDark ? Colors.white70 : Colors.grey[800]!;
+    isDark ? Colors.white70 : const Color(0xFF8B9BAA);
 
     return Column(
       children: List.generate(
@@ -1388,173 +1455,60 @@ class _TimetablePageState extends State<TimetablePage>
       ),
     );
   }
-  Widget _buildDayStack(
-      List<Map<String, dynamic>> dayDocs,
-      ) {
-    final bool isDark =
-        Theme.of(context).brightness == Brightness.dark;
+  Widget _buildDayStack(List<Map<String, dynamic>> dayDocs, DateTime day) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final grid = dark ? const Color(0xFF283747) : const Color(0xFFEAF0F5);
+    final now = DateTime.now();
+    final isToday = DateUtils.isSameDay(day, now);
+    final layout = _layoutDayEvents(dayDocs);
+    return LayoutBuilder(builder: (context, constraints) {
+      final width = constraints.maxWidth;
+      return Stack(clipBehavior: Clip.hardEdge, children: [
+        Column(children: List.generate(24, (i) => Container(height: _hourHeight,
+            decoration: BoxDecoration(color: isToday ? _mainStayColor.withOpacity(dark ? .10 : .065) : Colors.transparent,
+                border: Border(bottom: BorderSide(color: grid), right: BorderSide(color: grid)))))),
+        ...layout.map((data) {
+          final top = (data['layoutStart'] as int) / 60 * _hourHeight;
+          final height = ((data['layoutEnd'] as int) - (data['layoutStart'] as int)) / 60 * _hourHeight;
+          final unit = width / (data['laneCount'] as int);
+          final cardWidth = unit * (data['laneSpan'] as int);
+          final title = (data['title'] ?? '').toString();
+          final location = (data['place_name'] ?? data['location_name'] ?? data['location'] ?? '').toString().trim();
+          final color = _cottonColor(Color(_toColorInt(data['ui_color'], title)));
+          final h = math.max(1.0, height - 1);
+          final w = math.max(1.0, cardWidth - 2);
+          final ink = const Color(0xFF203448);
+          return Positioned(top: top, left: (data['lane'] as int) * unit + 1, width: w, height: h,
+              child: GestureDetector(onTap: () => _openScheduleDetail(data), child: Container(
+                clipBehavior: Clip.hardEdge,
+                decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(7)),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Expanded(child: LayoutBuilder(builder: (context, c) {
+                    if (c.maxHeight < 12 || c.maxWidth < 5) return const SizedBox.shrink();
+                    final showTime = h >= 46 && w >= 40;
+                    final showLocation = h >= 78 && w >= 40 && location.isNotEmpty;
+                    return Padding(padding: EdgeInsets.symmetric(horizontal: w >= 30 ? 3 : 1, vertical: h >= 20 ? 3 : 0), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      if (showTime) Text('${data['starttime']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, color: ink.withOpacity(.7), height: 1.1)),
+                      Flexible(child: Text(title, maxLines: math.max(1, ((h - (showTime ? 12 : 0) - (showLocation ? 12 : 0) - 6) / 12).floor()), overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, height: 1.15, fontWeight: FontWeight.w700, color: ink))),
+                      if (showLocation) Text(location, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, height: 1.1, color: ink.withOpacity(.65))),
+                    ]));
+                  })),
+                ]),
+              )));
+        }),
+        if (isToday) Positioned(
+          top: (now.hour + now.minute / 60) * _hourHeight,
+          left: 0, right: 0,
+          child: IgnorePointer(child: Row(children: [
+            Container(width: 6, height: 6, decoration: const BoxDecoration(color: _mainStayColor, shape: BoxShape.circle)),
+            Expanded(child: Container(height: 1.5, color: _mainStayColor)),
+          ])),
+        ),
+      ]);
+    });
+  }
+}
 
-    final Color gridLineColor =
-    isDark ? const Color(0xFF333333) : Colors.grey.shade100;
-
-    final layouted = _layoutDayEvents(dayDocs);
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final dayWidth = constraints.maxWidth;
-
-        int maxLane = 0;
-
-        for (final e in layouted) {
-          final lane = e['lane'] ?? 0;
-
-          if (lane > maxLane) {
-            maxLane = lane;
-          }
-        }
-
-        final totalLanes = maxLane + 1;
-
-        return Stack(
-          children: [
-            Column(
-              children: List.generate(
-                24,
-                    (i) => Container(
-                  height: _hourHeight,
-                  decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(
-                        color: gridLineColor,
-                      ),
-                      right: BorderSide(
-                        color: gridLineColor,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            ...layouted.map(
-                  (data) {
-                final start =
-                (data['starttime'] ?? "00:00").split(':');
-
-                final top = (double.parse(start[0]) +
-                    double.parse(start[1]) / 60) *
-                    _hourHeight;
-
-                final durationMinutes =
-                    data['duration_minutes'] ?? 60;
-
-                final height =
-                    (durationMinutes / 60.0) * _hourHeight;
-
-                final lane = data['lane'] ?? 0;
-
-                final itemWidth = dayWidth / totalLanes;
-
-                final computedHeight =
-                math.max(height - 2, 16.0);
-
-                final title = data['title'] ?? "";
-
-                final locationName = (data['place_name'] ??
-                    data['location_name'] ??
-                    data['location'] ??
-                    '')
-                    .toString()
-                    .trim();
-
-                final colorVal = _toColorInt(
-                  data['ui_color'],
-                  title,
-                );
-
-                final textAvailableHeight =
-                    computedHeight - 4;
-
-                final calculatedMaxLines =
-                (textAvailableHeight / 12.5).floor();
-
-                final allowedLines = math.max(
-                  calculatedMaxLines,
-                  1,
-                );
-
-                final showLocation = computedHeight > 36 &&
-                    locationName.isNotEmpty;
-
-                final titleMaxLines = showLocation
-                    ? math.max(
-                  allowedLines - 1,
-                  1,
-                )
-                    : allowedLines;
-
-                return Positioned(
-                  top: top,
-                  left: lane * itemWidth,
-                  width: itemWidth - 3,
-                  height: computedHeight,
-                  child: GestureDetector(
-                    onTap: () => _openScheduleDetail(data),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Color(colorVal),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      clipBehavior: Clip.hardEdge,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              title,
-                              maxLines: titleMaxLines,
-                              softWrap: false,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          if (showLocation) ...[
-                            const SizedBox(height: 1),
-                            SizedBox(
-                              width: double.infinity,
-                              child: Text(
-                                locationName,
-                                maxLines: 1,
-                                softWrap: false,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ],
-        );
-      },
-    );
-  }}
 
 class _TimetableAddSheet extends StatefulWidget {
   const _TimetableAddSheet();
@@ -1564,7 +1518,7 @@ class _TimetableAddSheet extends StatefulWidget {
 }
 
 class _TimetableAddSheetState extends State<_TimetableAddSheet> {
-  static const Color _mainStayColor = Color(0xFF6FD0F1);
+  static const Color _mainStayColor = Color(0xFF38BDF8);
   List<int> _selectedRepeatDays = [];
   DateTime? _repeatEndDate;
   // 전역으로 통일된 kAppPaletteColors 사용
@@ -1621,7 +1575,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           colorValue:
           item['ui_color'] is int
               ? item['ui_color'] as int
-              : const Color(0xFF6FD0F1).value,
+              : const Color(0xFF38BDF8).value,
         ),
       ),
     );
@@ -1691,7 +1645,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
 
         final Color dialogBackground =
         isDark
-            ? const Color(0xFF1E1E1E)
+            ? const Color(0xFF121212)
             : Colors.white;
 
         final Color textColor =
@@ -1817,7 +1771,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
                 Brightness.dark;
 
         final dialogBackground = isDark
-            ? const Color(0xFF1E1E1E)
+            ? const Color(0xFF121212)
             : Colors.white;
 
         final textColor = isDark
@@ -2862,7 +2816,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             Brightness.dark;
 
     final cardBackground = isDark
-        ? const Color(0xFF1E1E1E)
+        ? const Color(0xFF121212)
         : Colors.white;
 
     final textColor = isDark
@@ -2879,7 +2833,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
 
     final dividerColor = isDark
         ? const Color(0xFF3A3A3A)
-        : Colors.grey.shade200;
+        : const Color(0xFFE3EDF5);
 
     return Container(
       margin: const EdgeInsets.only(
@@ -3430,7 +3384,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
 
   int _toColorInt(dynamic value) {
     if (value == null) {
-      return const Color(0xFF6FD0F1).value;
+      return const Color(0xFF38BDF8).value;
     }
 
     if (value is int) {
@@ -3442,7 +3396,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
     }
 
     return int.tryParse(value.toString()) ??
-        const Color(0xFF6FD0F1).value;
+        const Color(0xFF38BDF8).value;
   }
 
 
@@ -3513,6 +3467,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
   double? _selectedLongitude;
 
   @override
+  @override
   void initState() {
     super.initState();
 
@@ -3523,7 +3478,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     } else {
       _currentColor =
           int.tryParse(savedColor?.toString() ?? '') ??
-              const Color(0xFF6FD0F1).value;
+              const Color(0xFF38BDF8).value;
     }
 
     final dynamic forcedValue =
@@ -3535,32 +3490,123 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
     _isForcedMode = forcedValue == true;
 
+    // 빈 문자열을 제외하고 실제 저장된 값 반환
+    String firstValidText(List<dynamic> values) {
+      for (final value in values) {
+        if (value == null || value is Map) continue;
+
+        final result = value.toString().trim();
+
+        if (result.isNotEmpty &&
+            result.toLowerCase() != 'null' &&
+            result != '장소 추가' &&
+            result != '장소 미지정') {
+          return result;
+        }
+      }
+
+      return '';
+    }
+
+    // 유효한 좌표 반환
+    double? firstValidCoordinate(
+        List<dynamic> values, {
+          required bool isLatitude,
+        }) {
+      for (final value in values) {
+        if (value == null) continue;
+
+        final parsed = value is num
+            ? value.toDouble()
+            : double.tryParse(value.toString().trim());
+
+        if (parsed == null || !parsed.isFinite) {
+          continue;
+        }
+
+        if (isLatitude && (parsed < -90 || parsed > 90)) {
+          continue;
+        }
+
+        if (!isLatitude && (parsed < -180 || parsed > 180)) {
+          continue;
+        }
+
+        return parsed;
+      }
+
+      return null;
+    }
+
+    final dynamic rawLocation = widget.schedule['location'];
+
+    final Map<dynamic, dynamic> locationData =
+    rawLocation is Map ? rawLocation : {};
+
+    // 일정 제목
     _titleController = TextEditingController(
       text: widget.schedule['title']?.toString() ?? '',
     );
 
+    // 사용자가 직접 지정한 장소명을 가장 먼저 불러온다.
+    final String savedPlaceName = firstValidText([
+      widget.schedule['place_name'],
+      widget.schedule['placeName'],
+      widget.schedule['place'],
+      locationData['name'],
+      widget.schedule['location_name'],
+      widget.schedule['locationName'],
+      rawLocation is String ? rawLocation : null,
+      widget.schedule['place_address'],
+      locationData['address'],
+    ]);
+
     _locationController = TextEditingController(
-      text: widget.schedule['location_name']?.toString() ??
-          widget.schedule['location']?.toString() ??
-          widget.schedule['place_name']?.toString() ??
-          '',
+      text: savedPlaceName,
     );
+
+    // 저장된 장소 주소 복원
+    final String savedAddress = firstValidText([
+      widget.schedule['place_address'],
+      widget.schedule['placeAddress'],
+      locationData['address'],
+      widget.schedule['address'],
+    ]);
 
     _selectedPlaceAddress =
-        widget.schedule['place_address']?.toString();
+    savedAddress.isEmpty ? null : savedAddress;
 
-    _selectedLatitude = double.tryParse(
-      widget.schedule['place_lat']?.toString() ??
-          widget.schedule['latitude']?.toString() ??
-          '',
+    // 저장된 위도 복원
+    _selectedLatitude = firstValidCoordinate(
+      [
+        widget.schedule['place_lat'],
+        widget.schedule['placeLat'],
+        widget.schedule['latitude'],
+        widget.schedule['lat'],
+        locationData['latitude'],
+        locationData['lat'],
+      ],
+      isLatitude: true,
     );
 
-    _selectedLongitude = double.tryParse(
-      widget.schedule['place_lng']?.toString() ??
-          widget.schedule['longitude']?.toString() ??
-          '',
+    // 저장된 경도 복원
+    _selectedLongitude = firstValidCoordinate(
+      [
+        widget.schedule['place_lng'],
+        widget.schedule['placeLng'],
+        widget.schedule['longitude'],
+        widget.schedule['lng'],
+        locationData['longitude'],
+        locationData['lng'],
+      ],
+      isLatitude: false,
     );
+
+    debugPrint('========== 일정 장소 불러오기 ==========');
+    debugPrint('장소명: $savedPlaceName');
+    debugPrint('======================================');
   }
+
 
   @override
   void dispose() {
@@ -3571,7 +3617,289 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
   // 장소 선택 페이지(MapSelectionPage) 연동 메서드
   Future<void> _openMapSelection() async {
+    if (!mounted || _isLoading) return;
+
     final Map<String, dynamic> item = widget.schedule;
+
+    final bool hasLocation =
+        _locationController.text.trim().isNotEmpty ||
+            _selectedLatitude != null ||
+            _selectedLongitude != null;
+
+    if (hasLocation) {
+      final action = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) {
+          final bool isDark =
+              Theme.of(dialogContext).brightness ==
+                  Brightness.dark;
+
+          const Color accent = Color(0xFF38BDF8);
+
+          final Color backgroundColor = isDark
+              ? const Color(0xFF121212)
+              : Colors.white;
+
+          final Color textColor = isDark
+              ? Colors.white
+              : const Color(0xFF17212B);
+
+          final Color mutedColor = isDark
+              ? const Color(0xFFA1A1AA)
+              : const Color(0xFF8493A5);
+
+          final Color surfaceColor = isDark
+              ? const Color(0xFF202020)
+              : const Color(0xFFF4F9FC);
+
+          final String currentPlace =
+          _locationController.text.trim();
+
+          return Dialog(
+            backgroundColor: backgroundColor,
+            surfaceTintColor: Colors.transparent,
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 28,
+              vertical: 24,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(26),
+            ),
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  24, 26, 24, 14,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // 상단 장소 아이콘
+                    Container(
+                      width: 58,
+                      height: 58,
+                      decoration: BoxDecoration(
+                        color: accent.withOpacity(
+                          isDark ? 0.16 : 0.10,
+                        ),
+                        borderRadius:
+                        BorderRadius.circular(18),
+                      ),
+                      child: const Icon(
+                        Icons.location_on_outlined,
+                        color: accent,
+                        size: 30,
+                      ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    Text(
+                      '장소 설정',
+                      style: TextStyle(
+                        color: textColor,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+
+
+
+                    const SizedBox(height: 22),
+
+                    // 현재 지정된 장소
+                    // 카드 전체를 누르면 지도 화면으로 이동
+                    Material(
+                      color: surfaceColor,
+                      borderRadius:
+                      BorderRadius.circular(14),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        borderRadius:
+                        BorderRadius.circular(14),
+
+                        onTap: () {
+                          Navigator.pop(
+                            dialogContext,
+                            'change',
+                          );
+                        },
+
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment:
+                            CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '현재 지정된 장소',
+                                style: TextStyle(
+                                  color: mutedColor,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+
+                              const SizedBox(height: 10),
+
+                              Row(
+                                children: [
+                                  const Icon(
+                                    Icons.location_on_outlined,
+                                    color: accent,
+                                    size: 22,
+                                  ),
+
+                                  const SizedBox(width: 8),
+
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          currentPlace.isEmpty
+                                              ? '지정된 위치'
+                                              : currentPlace,
+                                          maxLines: 2,
+                                          overflow:
+                                          TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: textColor,
+                                            fontSize: 15,
+                                            fontWeight:
+                                            FontWeight.w700,
+                                          ),
+                                        ),
+
+                                        if ((_selectedPlaceAddress ?? '')
+                                            .trim()
+                                            .isNotEmpty) ...[
+                                          const SizedBox(
+                                            height: 5,
+                                          ),
+
+                                          Text(
+                                            _selectedPlaceAddress!,
+                                            maxLines: 2,
+                                            overflow:
+                                            TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: mutedColor,
+                                              fontSize: 11,
+                                              height: 1.4,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+
+                                  const SizedBox(width: 8),
+
+                                  // 지도 화면 이동 화살표
+                                  const Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: accent,
+                                    size: 24,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 22),
+
+                    // 장소 변경 버튼 삭제
+                    // 장소 지정 해제 버튼만 유지
+                    SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: TextButton.icon(
+                        onPressed: () {
+                          Navigator.pop(
+                            dialogContext,
+                            'remove',
+                          );
+                        },
+
+                        icon: const Icon(
+                          Icons.location_off_outlined,
+                          size: 20,
+                        ),
+
+                        label: const Text(
+                          '장소 지정 해제',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+
+                        style: TextButton.styleFrom(
+                          backgroundColor: isDark
+                              ? const Color(0xFF281B1B)
+                              : const Color(0xFFFFF5F5),
+                          foregroundColor:
+                          const Color(0xFFEF6666),
+                          shape: RoundedRectangleBorder(
+                            borderRadius:
+                            BorderRadius.circular(13),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // 취소 버튼
+                    SizedBox(
+                      width: double.infinity,
+                      height: 42,
+                      child: TextButton(
+                        onPressed: () {
+                          Navigator.pop(dialogContext);
+                        },
+
+                        style: TextButton.styleFrom(
+                          foregroundColor: mutedColor,
+                        ),
+
+                        child: const Text(
+                          '취소',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+
+      if (!mounted || action == null) return;
+
+      // 장소 지정 해제
+      if (action == 'remove') {
+        await _clearSelectedPlace();
+        return;
+      }
+
+      // 현재 지정된 장소 카드를 누른 경우에만 지도 이동
+      if (action != 'change') return;
+    }
+
+    // ================================================
+    // 지도 선택 화면
+    // ================================================
 
     final DateTime targetDate =
         DateTime.tryParse(
@@ -3582,7 +3910,8 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     final String startTime =
         item['starttime']?.toString() ?? '09:00';
 
-    final List<String> timeParts = startTime.split(':');
+    final List<String> timeParts =
+    startTime.split(':');
 
     final int hour =
         int.tryParse(
@@ -3596,102 +3925,189 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
         ) ??
             0;
 
-    // 현재 저장된 색상 가져오기
-    int colorValue = const Color(0xFF6FD0F1).value;
-
-    final dynamic savedColor = item['ui_color'];
-
-    if (savedColor is int) {
-      colorValue = savedColor;
-    } else if (savedColor != null) {
-      colorValue =
-          int.tryParse(savedColor.toString()) ??
-              const Color(0xFF6FD0F1).value;
-    }
-
     final result = await Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => MapSelectionPage(
           startTime: TimeOfDay(
-            hour: hour.clamp(0, 23),
-            minute: minute.clamp(0, 59),
+            hour: hour.clamp(0, 23).toInt(),
+            minute: minute.clamp(0, 59).toInt(),
           ),
           duration: 60,
           selectedDate: targetDate,
           isFromCalendar: true,
           title: _titleController.text,
-          colorValue: colorValue,
+          colorValue: _currentColor,
         ),
       ),
     );
 
-    if (!mounted || result == null) {
-      return;
-    }
+    if (!mounted || result == null) return;
 
-    if (result is! Map) {
-      debugPrint('❌ MapSelectionPage 결과가 Map이 아닙니다.');
-      debugPrint('result = $result');
-      return;
-    }
+    if (result is! Map) return;
 
     final dynamic rawLocation = result['location'];
 
-    if (rawLocation is! Map) {
-      debugPrint('❌ location 데이터가 없습니다.');
-      debugPrint('result = $result');
-      return;
-    }
+    if (rawLocation is! Map) return;
 
     final String placeName =
-        rawLocation['name']?.toString() ?? '';
+        rawLocation['name']?.toString().trim() ?? '';
 
     final String placeAddress =
-        rawLocation['address']?.toString() ?? '';
+        rawLocation['address']?.toString().trim() ?? '';
 
-    final double? latitude =
-    double.tryParse(
+    final double? latitude = double.tryParse(
       rawLocation['latitude']?.toString() ?? '',
     );
 
-    final double? longitude =
-    double.tryParse(
+    final double? longitude = double.tryParse(
       rawLocation['longitude']?.toString() ?? '',
     );
 
-    debugPrint('================================');
-    debugPrint('📍 장소 선택 완료');
-    debugPrint('name = $placeName');
-    debugPrint('address = $placeAddress');
-    debugPrint('lat = $latitude');
-    debugPrint('lng = $longitude');
-    debugPrint('================================');
+    if (placeName.isEmpty ||
+        latitude == null ||
+        longitude == null ||
+        !latitude.isFinite ||
+        !longitude.isFinite ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            '장소 정보를 확인할 수 없습니다.',
+          ),
+        ),
+      );
+
+      return;
+    }
 
     setState(() {
-      // 화면 표시
       _locationController.text = placeName;
 
-      // 선택한 장소 상세정보
       _selectedPlaceAddress = placeAddress;
       _selectedLatitude = latitude;
       _selectedLongitude = longitude;
 
-      // widget.schedule 데이터에도 반영
       item['place_name'] = placeName;
       item['place_address'] = placeAddress;
       item['place_lat'] = latitude;
       item['place_lng'] = longitude;
 
-      // 기존 코드 호환
       item['location_name'] = placeName;
       item['location'] = placeName;
       item['latitude'] = latitude;
       item['longitude'] = longitude;
+
+      item['place_cleared'] = false;
+    });
+  }
+  Future<void> _clearSelectedPlace() async {
+    if (!mounted || _isLoading) return;
+
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+
+    final String docId =
+        widget.schedule['docId']?.toString().trim() ?? '';
+
+    if (uid == null || docId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('일정 정보를 찾을 수 없습니다.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
     });
 
-    debugPrint('✅ 선택한 장소가 현재 일정 데이터에 반영됨');
+    try {
+      final scheduleRef = FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .collection('schedules')
+          .doc(docId);
+
+      // 장소명, 주소, 기존 GPS 좌표 모두 초기화
+      final Map<String, dynamic> clearData = {
+        'place_name': '',
+        'placeName': '',
+        'place': '',
+        'location_name': '',
+        'locationName': '',
+        'location': '',
+
+        'place_address': '',
+        'placeAddress': '',
+        'address': '',
+
+        'place_lat': null,
+        'place_lng': null,
+        'placeLat': null,
+        'placeLng': null,
+
+        'latitude': null,
+        'longitude': null,
+        'lat': null,
+        'lng': null,
+
+        'gps_lat': null,
+        'gps_lng': null,
+        'gpsLat': null,
+        'gpsLng': null,
+
+        'place_cleared': true,
+        'updated_at': FieldValue.serverTimestamp(),
+      };
+
+      // 기존 일정에만 적용
+      await scheduleRef.update(clearData);
+
+      if (!mounted) return;
+
+      setState(() {
+        _locationController.clear();
+
+        _selectedPlaceAddress = '';
+        _selectedLatitude = null;
+        _selectedLongitude = null;
+
+        widget.schedule.addAll(clearData);
+      });
+
+      widget.onUpdated();
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('장소 지정이 해제되었습니다.'),
+        ),
+      );
+    } catch (e, stackTrace) {
+      debugPrint('장소 지정 해제 실패: $e');
+      debugPrint('$stackTrace');
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            '장소 지정 해제에 실패했습니다. 다시 시도해주세요.',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
+
 
   void _showColorPickerPopup() {
     showModalBottomSheet(
@@ -3851,7 +4267,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
             return AlertDialog(
               backgroundColor:
-              isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              isDark ? const Color(0xFF121212) : Colors.white,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(20),
               ),
@@ -3887,7 +4303,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
                     backgroundColor:
-                    const Color(0xFF6FD0F1),
+                    const Color(0xFF38BDF8),
                   ),
                   onPressed: () {
                     Navigator.pop(
@@ -4123,6 +4539,11 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
   }
 
   Future<void> _deleteSchedule(BuildContext context) async {
+    if (widget.schedule['is_calendar_sync'] == true || widget.schedule['is_device_calendar'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('삼성 캘린더 원본에서 일정을 삭제해 주세요.')));
+      return;
+    }
+
     final uid = FirebaseAuth.instance.currentUser?.uid;
 
     if (uid == null) return;
@@ -4173,7 +4594,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
             return AlertDialog(
               backgroundColor:
-              isDark ? const Color(0xFF1E1E1E) : Colors.white,
+              isDark ? const Color(0xFF121212) : Colors.white,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(20),
               ),
@@ -4381,10 +4802,9 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
         try {
           final plugin = DeviceCalendarPlugin();
 
-          await plugin.deleteEvent(
-            calendarId,
-            calendarEventId,
-          );
+          // Native event IDs may identify an entire recurring series.
+          // Delete the source occurrence in Samsung Calendar instead.
+          debugPrint("기기 원본 일정 삭제는 삼성 캘린더에서 진행하세요.");
         } catch (e) {
           debugPrint(
             '기기 캘린더 삭제 오류: $e',
@@ -4439,13 +4859,13 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
         Theme.of(context).brightness == Brightness.dark;
 
     final Color sheetBackground =
-    isDark ? const Color(0xFF1E1E1E) : Colors.white;
+    isDark ? const Color(0xFF121212) : Colors.white;
 
     final Color fieldBackground =
-    isDark ? const Color(0xFF2A2A2A) : Colors.grey.shade50;
+    isDark ? const Color(0xFF223346) : const Color(0xFFF5F9FC);
 
     final Color borderColor =
-    isDark ? const Color(0xFF3A3A3A) : Colors.grey.shade200;
+    isDark ? const Color(0xFF3A3A3A) : const Color(0xFFE3EDF5);
 
     final Color titleColor =
     isDark ? Colors.white : Colors.black87;
@@ -4631,7 +5051,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                   ),
                 ),
                 value: _isForcedMode,
-                activeColor: const Color(0xFF6FD0F1),
+                activeColor: const Color(0xFF38BDF8),
                 contentPadding: EdgeInsets.zero,
                 onChanged: (val) {
                   setState(() {
@@ -4648,7 +5068,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                 height: 48,
                 child: ElevatedButton(
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF6FD0F1),
+                    backgroundColor: const Color(0xFF38BDF8),
                     foregroundColor: Colors.white,
                     elevation: 0,
                     shape: RoundedRectangleBorder(

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
@@ -9,6 +11,7 @@ import 'package:intl/intl.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stayapp/point_page.dart';
+import 'camera_timer_page.dart';
 
 enum DepartureState {
   normal,
@@ -29,6 +32,7 @@ class TimerPage extends StatefulWidget {
 
   final bool forceMode;
   final bool autoStarted;
+  final bool freeStudy;
 
   final DateTime? startTime;
   final DateTime? endTime;
@@ -46,6 +50,7 @@ class TimerPage extends StatefulWidget {
     this.durationMinutesFromSchedule,
     this.forceMode = false,
     this.autoStarted = false,
+    this.freeStudy = false,
     this.startTime,
     this.endTime,
     this.title,
@@ -58,11 +63,14 @@ class TimerPage extends StatefulWidget {
 
 class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
+  Route<dynamic>? _locationWarningRoute;
+  bool _gpsCheckBusy = false;
   bool _isForceExited = false;
   bool _isAlarmRunning = false;
   bool _isTimerOpen = false;
   bool _isNavigating = false;
   bool _isDepartureDialogShowing = false;
+  bool _isNavigatingToArrival = false;
   bool _isTimerRunning = false;
   bool _isWaitingForArrival = true;
   bool _isLocationDialogShowing = false;
@@ -72,11 +80,22 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   bool _isSessionFinished = false;
   bool _isSnoozing = false;
   bool _isPausedByAction = false; // 미루기/포기/광고 상태 전체 통제
-  bool _notificationInitialized = false;
   bool _isAppExitHandling = false;
+  bool _isAppInForeground = true;
+  bool _locationStreamBusy = false;
+  Timer? _locationRetryTimer;
+  Timer? _locationWatchdog;
+  Timer? _bannerRetryTimer;
+  bool _locationPollBusy = false;
+  bool _plainLocationStream = false;
+  bool _locationTrackingStopped = false;
+  DateTime? _lastLocationUpdate;
+  bool _locationUnavailable = false;
+  bool _departureNotificationSent = false;
 
   List<Map<String, dynamic>> _cachedSchedules = [];
   Timer? _snoozeTimer;
+  DateTime? _snoozeDeadline;
   Timer? _mainTimer;
   Timer? _locationTimer;
   Timer? _alarmRepeatTimer;
@@ -105,7 +124,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   DateTime? _outOfRangeStartedAt;
   double? _targetLat;
   double? _targetLng;
-  double _progress = 1.0;
+  double _progress = 0.0;
   double _movementDistance = 0;
   double _calibratedLat = 0;
   double _calibratedLng = 0;
@@ -128,6 +147,10 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   Position? _lastPosition;
   int _elapsedSeconds = 0;
 
+  // 일반 모드에서 앱이 백그라운드로 이동해도 경과 시간을 정확히 계산하기 위한 기준 시각
+  DateTime? _studySegmentStartedAt;
+  int _studySegmentBaseSeconds = 0;
+
   StreamSubscription<Position>? _positionStream;
 
 
@@ -137,7 +160,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
     WidgetsBinding.instance.addObserver(this);
 
-    _initializeNotifications();
 
     _activeTitle = widget.title ?? '집중 세션';
     _isAlarmPlaying = false;
@@ -155,8 +177,8 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         ? widget.durationMinutes
         : (widget.durationMinutesFromSchedule ?? 1);
 
-    _remainingSeconds = _targetMinutes * 60;
-    _timeLeft = _formatTime(_remainingSeconds);
+    _remainingSeconds = 0;
+    _timeLeft = _formatTime(_elapsedSeconds);
 
     FlutterRingtonePlayer().stop();
 
@@ -181,156 +203,40 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   Future<void> _initializeNotifications() async {
-    if (_notificationInitialized) return;
-
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
-    );
-
-    const settings = InitializationSettings(
-      android: androidSettings,
-    );
-
-    await _notifications.initialize(
-      settings,
-      onDidReceiveNotificationResponse: (response) {
-        // 알림 클릭 시 앱으로 복귀
-      },
-    );
-
-    final androidPlugin = _notifications
-        .resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-
-    await androidPlugin?.requestNotificationsPermission();
-
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        'study_timer_channel',
-        '공부 타이머',
-        description: '공부 세션 타이머 알림',
-        importance: Importance.high,
-        playSound: false,
-        enableVibration: false,
-        showBadge: false,
-      ),
-    );
-
-    _notificationInitialized = true;
+    await _notifications.initialize(const InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+    ));
+    if (Platform.isAndroid) {
+      await _notifications.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.requestNotificationsPermission();
+    }
+    await _notifications.cancel(9998);
+    await _notifications.cancel(9999);
   }
 
-  Future<void> _showTimerNotification() async {
-    if (!_notificationInitialized) {
-      await _initializeNotifications();
-    }
-
-    if (_isSessionFinished) {
-      await _notifications.cancel(9999);
-      return;
-    }
-
-    if (_isWaitingForArrival ||
-        _isSnoozing ||
-        !_isTimerRunning ||
-        _remainingSeconds <= 0) {
-      return;
-    }
-
-    final String remainingTime = _formatTime(_remainingSeconds);
-
-    final AndroidNotificationDetails androidDetails =
-    AndroidNotificationDetails(
-      'study_timer_channel',
-      '공부 타이머',
-      channelDescription: '공부 세션 타이머 알림',
-      importance: Importance.high,
-      priority: Priority.high,
-
-      // 알림을 스와이프로 제거하지 못하게 함
-      ongoing: true,
-      autoCancel: false,
-
-      onlyAlertOnce: true,
-      playSound: false,
-      enableVibration: false,
-      showWhen: false,
-
-      category: AndroidNotificationCategory.progress,
-      visibility: NotificationVisibility.public,
-      icon: '@mipmap/ic_launcher',
-      ticker: remainingTime,
-      subText: _activeTitle, // ★ '집중 세션' 고정 문구에서 일정 제목변수로 수정
-    );
-
-    final NotificationDetails details = NotificationDetails(
-      android: androidDetails,
-    );
-
-    await _notifications.show(
-      9999,
-      _activeTitle,
-      '남은 시간 $remainingTime',
-      details,
-    );
-  }
   Future<void> _failSessionForTampering(String reason) async {
-    if (_isSessionFinished || !widget.forceMode) return;
-
+    if (_isSessionFinished || !_isCalibrated) return;
     _isSessionFinished = true;
     _isPausedByAction = true;
-
-    _mainTimer?.cancel();
-    _mainTimer = null;
-    _snoozeTimer?.cancel();
-    _snoozeTimer = null;
-    _positionStream?.cancel();
-    _positionStream = null;
-    _locationTimer?.cancel();
-    _locationTimer = null;
-    _departureTimer?.cancel();
-    _alarmRepeatTimer?.cancel();
-    _alarmRepeatTimer = null;
-    _alarmLoopTimer?.cancel();
-    _alarmLoopTimer = null;
-
-    _stopAlarm();
-    await _cancelTimerNotification();
-
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    final sessionId = _sessionId;
-
-    if (uid == null || sessionId == null) return;
-
-    // 패널티 차감 및 DB 세션 정보 최종 갱신
-    await _updateUserPoints(-100);
-    await _saveSessionResult(true, reason);
-
+    final pageRoute = mounted ? ModalRoute.of(context) : null;
     _forceCleanupAll();
-
-    if (mounted) {
-      Navigator.of(context).pop(false);
+    final warning = _locationWarningRoute;
+    if (warning != null && warning.isActive) {
+      warning.navigator?.removeRoute(warning);
+    }
+    // Firestore의 오프라인 쓰기 큐에 실패 기록을 남긴다.
+    try {
+      await _saveSessionResult(true, reason)
+          .timeout(const Duration(seconds: 3));
+    } catch (e) {
+      debugPrint('실패 기록 전송 대기: $e');
+    }
+    if (mounted && pageRoute != null && pageRoute.isActive) {
+      pageRoute.navigator?.removeRoute(pageRoute, false);
     }
   }
-  Future<void> _checkNotificationPermission() async {
-    if (_isSessionFinished || !widget.forceMode) return;
-
-    final androidPlugin = _notifications
-        .resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-
-    final bool? enabled =
-    await androidPlugin?.areNotificationsEnabled();
-
-    if (enabled == false) {
-      await _failSessionForTampering(
-        '공부 중 알림 권한 해제',
-      );
-    }
-  }
-
 
   Future<void> _checkLocationPermissionAndService() async {
-    if (_isSessionFinished || !widget.forceMode) return;
+    if (_isSessionFinished || !_isCalibrated) return;
 
     final serviceEnabled =
     await Geolocator.isLocationServiceEnabled();
@@ -353,42 +259,83 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     }
   }
 
-
   Future<void> _checkSessionIntegrity() async {
-    if (_isSessionFinished ||
-        _isWaitingForArrival ||
-        !_isCalibrated) {
-      return;
-    }
+    if (_isSessionFinished || !_isCalibrated) return;
 
-    await _checkNotificationPermission();
-
-    if (_isSessionFinished) return;
+    // 일반 학습 모드에서는 백그라운드 GPS 제한으로 인한 오탐 실패를 막는다.
+    // 앱 복귀(resumed) 직후 다시 권한과 위치 서비스를 확인한다.
+    if (!widget.forceMode && !_isAppInForeground) return;
 
     await _checkLocationPermissionAndService();
   }
 
+  // Android가 직접 경과시간을 표시하므로 백그라운드에서 Dart 타이머가
+  // 정지해도 알림의 스톱워치는 계속 증가한다.
+  Future<void> _notificationQueue = Future<void>.value();
+  int _notificationRevision = 0;
 
-  Future<void> _cancelTimerNotification() async {
-    try {
-      await _notifications.cancel(9999);
-    } catch (e) {
-      debugPrint(
-        '타이머 알림 제거 오류: $e',
-      );
+  Future<void> _showStudyNotification() {
+    if (!Platform.isAndroid || !mounted || _isSessionFinished ||
+        !_isTimerRunning || _studySegmentStartedAt == null ||
+        _isWaitingForArrival || _isSnoozing || _isPausedByAction) {
+      return Future<void>.value();
     }
+    final revision = ++_notificationRevision;
+    final base = _studySegmentStartedAt!.subtract(
+      Duration(seconds: _studySegmentBaseSeconds),
+    );
+    _notificationQueue = _notificationQueue.then((_) async {
+      if (revision != _notificationRevision || !mounted ||
+          _isSessionFinished || !_isTimerRunning ||
+          _isWaitingForArrival || _isSnoozing || _isPausedByAction) return;
+      try {
+        await _notifications.show(
+          9999,
+          'STAY · 학습 중',
+          '$_activeTitle · 학습 경과시간',
+          NotificationDetails(android: AndroidNotificationDetails(
+            'stay_study_stopwatch_v1', 'STAY 학습 스톱워치',
+            channelDescription: '학습 중 누적 경과시간 표시',
+            importance: Importance.low,
+            priority: Priority.low,
+            color: const Color(0xFF35B7E6),
+            ongoing: true,
+            autoCancel: false,
+            onlyAlertOnce: true,
+            playSound: false,
+            enableVibration: false,
+            showWhen: true,
+            when: base.millisecondsSinceEpoch,
+            usesChronometer: true,
+            chronometerCountDown: false,
+            visibility: NotificationVisibility.private,
+          )),
+        );
+      } catch (e) {
+        debugPrint('학습 스톱워치 알림 오류: $e');
+      }
+    });
+    return _notificationQueue;
+  }
+
+  Future<void> _cancelTimerNotification() {
+    ++_notificationRevision;
+    _notificationQueue = _notificationQueue.then((_) async {
+      try {
+        await _notifications.cancel(9999);
+      } catch (e) {
+        debugPrint('타이머 알림 제거 오류: $e');
+      }
+    });
+    return _notificationQueue;
   }
 
   Future<void> _initializeAppState() async {
-    await _initAds();
-
-    // ★ 타이머 화면에서 스케줄을 DB에서 다시 찾지 않음
-    // ★ 메인 화면에서 전달받은 initialLat / initialLng만 사용
+    try { await _initializeNotifications(); } catch (e) { debugPrint('알림 초기화 오류: $e'); }
+    if (!mounted) return;
+    _initAds().catchError((Object e) { debugPrint('광고 초기화 오류: $e'); });
     await _initializeSession();
-
-    if (!mounted || _isSessionFinished) return;
-
-    _initLocationTracking();
+    if (mounted && !_isSessionFinished) _initLocationTracking();
   }
 
   Future<void> _initializeSession() async {
@@ -407,11 +354,11 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       double? lng = widget.initialLng;
 
       // 전달된 좌표가 없을 경우 세션 문서에서 장소 좌표 복구
-      if (lat == null ||
+      if (!widget.freeStudy && (lat == null ||
           lng == null ||
           !lat.isFinite ||
           !lng.isFinite ||
-          (lat == 0.0 && lng == 0.0)) {
+          (lat == 0.0 && lng == 0.0))) {
         try {
           final doc = await FirebaseFirestore.instance
               .collection('users')
@@ -452,11 +399,11 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         }
       }
 
-      if (lat == null ||
+      if (!widget.freeStudy && (lat == null ||
           lng == null ||
           !lat.isFinite ||
           !lng.isFinite ||
-          (lat == 0.0 && lng == 0.0)) {
+          (lat == 0.0 && lng == 0.0))) {
         if (mounted) {
           setState(() {
             _isInitializing = false;
@@ -535,32 +482,12 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
       if (!mounted || _isSessionFinished) return;
 
-      _lastPosition = currentPosition;
-
-      final double distanceFromTarget =
-      Geolocator.distanceBetween(
-        _targetLat!,
-        _targetLng!,
-        currentPosition.latitude,
-        currentPosition.longitude,
-      );
-
-      _movementDistance = distanceFromTarget;
-
-      if (distanceFromTarget <= _allowedRadius) {
-        await _startArrivalAndTimer(currentPosition);
-        return;
+      _isInitializing = false;
+      if (widget.freeStudy) {
+        _targetLat = currentPosition.latitude;
+        _targetLng = currentPosition.longitude;
       }
-
-      if (mounted) {
-        setState(() {
-          _isInitializing = false;
-          _isWaitingForArrival = true;
-          _isTimerRunning = false;
-        });
-      }
-
-      _initLocationTracking();
+      await _checkLocationLogic(currentPosition);
     } catch (e, stackTrace) {
       debugPrint('TimerPage 초기화 오류: $e');
       debugPrint('$stackTrace');
@@ -580,6 +507,17 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (_isCalibrated && !_isSessionFinished) {
+      _syncElapsedFromClock(rebuild: false);
+      if (widget.forceMode) {
+        _isSessionFinished = true;
+        unawaited(_saveSessionResult(true, '학습 화면 비정상 종료')
+            .catchError((Object e) { debugPrint('실패 기록 오류: $e'); }));
+      } else {
+        // 일반 모드는 화면이 내려가더라도 실패 처리하지 않고 현재 타이머 상태를 보존한다.
+        unawaited(_saveTimerState());
+      }
+    }
     _stopAlarm();
 
     _mainTimer?.cancel();
@@ -588,6 +526,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     _snoozeTimer?.cancel();
     _snoozeTimer = null;
 
+    _locationRetryTimer?.cancel();
     _positionStream?.cancel();
     _positionStream = null;
 
@@ -605,6 +544,9 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
     _cancelTimerNotification();
 
+    _locationTrackingStopped = true;
+    _locationWatchdog?.cancel();
+    _bannerRetryTimer?.cancel();
     _bannerAd?.dispose();
     _rewardedAd?.dispose();
 
@@ -613,122 +555,269 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _startArrivalAndTimer(Position position) async {
-    if (_isSessionFinished ||
-        _isForceExited ||
-        _isCalibrated) {
+
+  Future<void> _requestStudyEnd() async {
+    if (!mounted ||
+        _isSessionFinished ||
+        _isNavigating ||
+        _isPausedByAction ||
+        _isDepartureDialogShowing) {
       return;
     }
 
-    // ============================================================
-    // 최초 도착 GPS를 기준점으로 확정
-    // ============================================================
+    setState(() => _isNavigating = true);
 
+    try {
+      _syncElapsedFromClock(rebuild: false);
+      await _checkSessionIntegrity();
+
+      if (!mounted || _isSessionFinished) return;
+
+      _syncElapsedFromClock(rebuild: false);
+
+      // 1시간 초과 학습은 정상 종료
+      if (_elapsedSeconds > 3600) {
+        await _showSuccessDialog();
+        return;
+      }
+
+      final dark =
+          Theme.of(context).brightness == Brightness.dark;
+
+      const blue = Color(0xFF35B7E6);
+
+      final ink = dark
+          ? Colors.white
+          : const Color(0xFF435563);
+
+      final muted = dark
+          ? Colors.white70
+          : const Color(0xFF84919C);
+
+      final surface = dark
+          ? const Color(0xFF334155)
+          : const Color(0xFFF1F4F6);
+
+      String reason = '';
+
+      final entered = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, update) => Dialog(
+            backgroundColor:
+            dark ? const Color(0xFF1E293B) : Colors.white,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 24,
+              vertical: 20,
+            ),
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '학습을 종료할까요?',
+                      style: TextStyle(
+                        color: ink,
+                        fontSize: 19,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '1시간 이하 종료 시 학습 실패 · 200P 차감',
+                      style: TextStyle(
+                        color: muted,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      minLines: 2,
+                      maxLines: 2,
+                      maxLength: 500,
+                      cursorColor: blue,
+                      onChanged: (value) {
+                        update(() => reason = value.trim());
+                      },
+                      style: TextStyle(
+                        color: ink,
+                        fontSize: 14,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: '포기 사유를 입력해주세요.',
+                        hintStyle: TextStyle(
+                          color: muted,
+                          fontSize: 13,
+                        ),
+                        counterText: '',
+                        filled: true,
+                        fillColor: surface,
+                        contentPadding:
+                        const EdgeInsets.all(12),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextButton(
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                            },
+                            style: TextButton.styleFrom(
+                              backgroundColor: surface,
+                              foregroundColor: ink,
+                              minimumSize: const Size(0, 44),
+                              shape: RoundedRectangleBorder(
+                                borderRadius:
+                                BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: const Text('취소'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: reason.isEmpty
+                                ? null
+                                : () {
+                              Navigator.pop(
+                                ctx,
+                                reason,
+                              );
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: blue,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size(0, 44),
+                              shape: RoundedRectangleBorder(
+                                borderRadius:
+                                BorderRadius.circular(12),
+                              ),
+                            ),
+                            child: const Text('포기하기'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      if (!mounted ||
+          _isSessionFinished ||
+          entered == null ||
+          entered.trim().isEmpty) {
+        return;
+      }
+
+      await _checkSessionIntegrity();
+
+      if (!mounted || _isSessionFinished) return;
+
+      _syncElapsedFromClock(rebuild: false);
+
+      // 사유 입력 중 1시간을 초과했다면 정상 종료
+      if (_elapsedSeconds > 3600) {
+        await _showSuccessDialog();
+        return;
+      }
+
+      // 포인트 결제 및 광고 중 학습시간 정지
+      final wasRunning = _isTimerRunning;
+
+      _isPausedByAction = true;
+      _pauseStudyTimer();
+
+      bool paid = false;
+
+      try {
+        paid = await _payWithTopUp(200);
+      } finally {
+        _isPausedByAction = false;
+
+        if (!paid &&
+            mounted &&
+            !_isSessionFinished &&
+            wasRunning) {
+          _startStudyTimer();
+        }
+      }
+
+      if (!paid || !mounted || _isSessionFinished) {
+        return;
+      }
+
+      // 1시간 이하 학습 실패 처리
+      _isSessionFinished = true;
+
+      _forceCleanupAll();
+
+      try {
+        await _saveSessionResult(
+          true,
+          entered.trim(),
+        ).timeout(const Duration(seconds: 8));
+      } catch (e) {
+        _showSnack('실패 기록 서버 확인 지연: $e');
+      }
+
+      if (mounted) {
+        Navigator.of(context).pop(false);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isNavigating = false);
+      }
+    }
+  }
+
+
+  Future<void> _startArrivalAndTimer(Position position) async {
+    if (!mounted || _isSessionFinished || _isForceExited || _isCalibrated) return;
     _calibratedLat = position.latitude;
     _calibratedLng = position.longitude;
-
     _startPosition = position;
-
     _isCalibrated = true;
-    _isWaitingForArrival = false;
-
-    _outOfRangeStartedAt = null;
-    _outStartTime = null;
-    _outOfRangeSeconds = 0;
-
-    // ============================================================
-    // 알람 제거
-    // ============================================================
-
-    _stopAlarm();
-
-    _alarmRepeatTimer?.cancel();
-    _alarmRepeatTimer = null;
-
-    // ============================================================
-    // 미루기 상태 제거
-    // ============================================================
-
-    _snoozeTimer?.cancel();
-    _snoozeTimer = null;
-
-    _snoozeRemainingSeconds = 0;
-    _isSnoozing = false;
-    _isPausedByAction = false;
-
-    // ============================================================
-    // 위치 팝업 제거
-    // ============================================================
-
-    if (_isDepartureDialogShowing &&
-        mounted &&
-        Navigator.of(
-          context,
-          rootNavigator: true,
-        ).canPop()) {
-      Navigator.of(
-        context,
-        rootNavigator: true,
-      ).pop();
-    }
-
-    _isDepartureDialogShowing = false;
-
-    // ============================================================
-    // 화면 상태 초기화
-    // ============================================================
-
-    if (mounted) {
-      setState(() {
-        _isInitializing = false;
-        _isWaitingForArrival = false;
-        _isTimerRunning = false;
-        _isAlarmRunning = false;
-        _isAlarmPlaying = false;
-        _isSnoozing = false;
-        _isPausedByAction = false;
-        _movementDistance = 0;
-      });
-    }
-
-    // ============================================================
-    // 최초 도착 위치 저장
-    // DB:
-    // users/{uid}/study_sessions/{sessionId}
-    // ============================================================
-
-    final user = FirebaseAuth.instance.currentUser;
+    _isInitializing = false;
 
     if (user != null && _sessionId != null) {
       try {
-        await FirebaseFirestore.instance
-            .collection('users')
-            .doc(user.uid)
-            .collection('study_sessions')
-            .doc(_sessionId)
-            .set(
-          {
-            'gps_lat': position.latitude,
-            'gps_lng': position.longitude,
-            'arrival_verified': true,
-          },
-          SetOptions(merge: true),
-        );
-      } catch (e) {
-        debugPrint('도착 위치 저장 오류: $e');
-      }
+        await FirebaseFirestore.instance.collection('users').doc(user!.uid)
+            .collection('study_sessions').doc(_sessionId).set({
+          'gps_lat': position.latitude, 'gps_lng': position.longitude,
+          'arrival_verified': true,
+          'is_success': false, 'is_failed': false,
+          'date': dateKey, 'subject': _activeTitle,
+          'start_time': DateTime.now().toIso8601String(),
+          'study_minutes': 0, 'heartbeat_at': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true)).timeout(const Duration(seconds: 8));
+      } catch (e) { await _failSessionForTampering('학습 시작 서버 연결 실패'); return; }
     }
-
-    // ============================================================
-    // 자동 타이머 시작
-    // ============================================================
-
-    if (!_isSessionFinished) {
-      _startStudyTimer();
-    }
+    await _checkSessionIntegrity();
+    if (mounted && !_isSessionFinished) _handleReturnToArea();
   }
+
   Future<void> _initAds() async {
     await MobileAds.instance.initialize();
+    if (!mounted || _isSessionFinished) return;
     _loadBannerAd();
     _loadRewardedAd();
   }
@@ -853,141 +942,140 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
 
-    if (_isSessionFinished ||
-        _isAppExitHandling) {
+    final bool isBackgroundState =
+        state == AppLifecycleState.inactive ||
+            state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused;
+
+    if (isBackgroundState) {
+      _isAppInForeground = false;
+
+      if (_isSessionFinished || !_isCalibrated) return;
+
+      // 일반 모드는 화면이 가려져도 실제 시작 시각을 기준으로 시간을 누적한다.
+      // 백그라운드에서는 UI 갱신용 1초 타이머만 멈추고 기준 시각은 유지한다.
+      if (!widget.forceMode &&
+          _isTimerRunning &&
+          !_isSnoozing &&
+          !_isPausedByAction) {
+        _syncElapsedFromClock(rebuild: false);
+        _mainTimer?.cancel();
+        _mainTimer = null;
+        unawaited(_showStudyNotification());
+        unawaited(_saveTimerState());
+      }
       return;
     }
 
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.detached) {
-      _handleAppExit();
+    if (state == AppLifecycleState.detached) {
+      _isAppInForeground = false;
+
+      if (_isSessionFinished || !_isCalibrated) return;
+
+      if (widget.forceMode) {
+        unawaited(_handleAppExit());
+      } else {
+        _syncElapsedFromClock(rebuild: false);
+        _mainTimer?.cancel();
+        _mainTimer = null;
+        unawaited(_saveTimerState());
+      }
+      return;
+    }
+
+    if (state == AppLifecycleState.resumed) {
+      _isAppInForeground = true;
+
+      if (_isSessionFinished) return;
+      if (_bannerAd == null) _loadBannerAd();
+      if (_isSnoozing) _refreshSnoozeClock();
+      unawaited(_pollLocation(force: true));
+      if (!_isCalibrated) { _initLocationTracking(); return; }
+
+      if (!widget.forceMode &&
+          _isTimerRunning &&
+          !_isSnoozing &&
+          !_isPausedByAction) {
+        // 백그라운드에 있던 시간을 실제 시각 차이로 한 번에 반영한다.
+        _syncElapsedFromClock();
+        _startStudyTicker();
+        unawaited(_showStudyNotification());
+        unawaited(_saveTimerState());
+      }
+
+      // 기존 TimerPage를 유지한 채 GPS 확인을 다시 시작한다.
+      _initLocationTracking();
+      if (_isAlarmRunning && !_isDepartureDialogShowing && !_isSnoozing) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _isAlarmRunning && !_isSessionFinished) _showPointActionDialog();
+        });
+      }
+      unawaited(_checkSessionIntegrity());
     }
   }
 
   Future<void> _handleAppExit() async {
-    if (_isSessionFinished ||
-        _isAppExitHandling) {
-      return;
-    }
-
-    if (_sessionId == null ||
-        _sessionId!.isEmpty) {
-      return;
-    }
-
+    if (_isSessionFinished || _isAppExitHandling || !_isCalibrated) return;
     _isAppExitHandling = true;
-
-    try {
-      await _markForceSessionFailed(
-        '앱 종료 또는 백그라운드 이탈',
-        _sessionId!,
-      );
-
-      _forceCleanupAll();
-    } catch (e) {
-      debugPrint(
-        '앱 종료 실패 처리 오류: $e',
-      );
-    }
+    await _failSessionForTampering('앱 비정상 종료');
   }
 
-
   Future<void> _saveTimerState() async {
+    if (_isTimerRunning) {
+      _syncElapsedFromClock(rebuild: false);
+    }
+
     final prefs = await SharedPreferences.getInstance();
 
-    await prefs.setInt(
-      'remain_$_prefsKey',
-      _remainingSeconds,
-    );
-
-    await prefs.setInt(
-      'elapsed_$_prefsKey',
-      _elapsedSeconds,
-    );
-
-    await prefs.setInt(
-      'target_$_prefsKey',
-      _targetMinutes,
-    );
-
+    await prefs.setInt('remain_$_prefsKey', _remainingSeconds);
+    await prefs.setInt('elapsed_$_prefsKey', _elapsedSeconds);
+    await prefs.setInt('target_$_prefsKey', _targetMinutes);
     await prefs.setString(
       'last_time_$_prefsKey',
       DateTime.now().toIso8601String(),
     );
-
-    if (!_isSessionFinished &&
-        !_isWaitingForArrival &&
-        _isTimerRunning &&
-        !_isSnoozing &&
-        _remainingSeconds > 0) {
-      await _showTimerNotification();
+    await prefs.setBool(
+      'running_$_prefsKey',
+      _isTimerRunning && _studySegmentStartedAt != null,
+    );
+    if (_studySegmentStartedAt != null) {
+      await prefs.setString(
+        'segment_start_$_prefsKey',
+        _studySegmentStartedAt!.toIso8601String(),
+      );
+      await prefs.setInt(
+        'segment_base_$_prefsKey',
+        _studySegmentBaseSeconds,
+      );
+    } else {
+      await prefs.remove('segment_start_$_prefsKey');
+      await prefs.setInt('segment_base_$_prefsKey', _elapsedSeconds);
     }
   }
 
   Future<void> _restoreTimerState() async {
-    if (_isWaitingForArrival || !_isCalibrated) {
-      return;
-    }
-
+    if (_isWaitingForArrival || !_isCalibrated) return;
     final prefs = await SharedPreferences.getInstance();
+    _elapsedSeconds = prefs.getInt('elapsed_$_prefsKey') ?? _elapsedSeconds;
+    _studySegmentBaseSeconds =
+        prefs.getInt('segment_base_$_prefsKey') ?? _elapsedSeconds;
 
-    final remain = prefs.getInt('remain_$_prefsKey');
-    final elapsed = prefs.getInt('elapsed_$_prefsKey');
-    final target = prefs.getInt('target_$_prefsKey');
-    final lastTime = prefs.getString('last_time_$_prefsKey');
+    final savedStart = prefs.getString('segment_start_$_prefsKey');
+    final wasRunning = prefs.getBool('running_$_prefsKey') ?? false;
 
-    if (remain == null ||
-        elapsed == null ||
-        target == null ||
-        lastTime == null) {
-      return;
-    }
-
-    final pausedDuration =
-    DateTime.now().difference(
-      DateTime.parse(lastTime),
-    );
-
-    final diffSeconds = pausedDuration.inSeconds;
-
-    _targetMinutes = target;
-
-    _remainingSeconds =
-        (remain - diffSeconds).clamp(0, 999999);
-
-    _elapsedSeconds =
-        elapsed + diffSeconds;
-
-    if (!mounted) return;
-
-    setState(() {
-      _timeLeft =
-          _formatTime(_remainingSeconds);
-
-      _progress =
-          (_remainingSeconds /
-              (_targetMinutes * 60))
-              .clamp(0.0, 1.0);
-    });
-
-    if (_remainingSeconds <= 0) {
-      await _cancelTimerNotification();
-
-      if (!_isSessionFinished) {
-        _showSuccessDialog();
+    if (wasRunning && savedStart != null) {
+      _studySegmentStartedAt = DateTime.tryParse(savedStart);
+      if (_studySegmentStartedAt != null) {
+        _isTimerRunning = true;
+        _syncElapsedFromClock();
+        _startStudyTicker();
+        unawaited(_showStudyNotification());
+        return;
       }
-
-      return;
     }
 
-    if (!_isWaitingForArrival &&
-        _isCalibrated) {
-      _isTimerRunning = false;
-      _startStudyTimer();
-    }
+    _timeLeft = _formatTime(_elapsedSeconds);
   }
-
 
   // [추가된 함수] 포인트 업데이트 로직 (Firestore 트랜잭션)
   Future<void> _updateUserPoints(int amount) async {
@@ -1025,587 +1113,386 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
   // [수정된 함수] 포기 사유 입력 다이얼로그
   // 포기 사유 입력 다이얼로그
-  Future<String?> _showReasonInputDialog({
-    required int penaltyPoints,
-  }) async {
-    final bool isDarkMode =
-        Theme.of(context).brightness == Brightness.dark;
-
-    final Color dialogBackground =
-    isDarkMode ? const Color(0xFF1E1E1E) : Colors.white;
-    final Color titleColor =
-    isDarkMode ? Colors.white : const Color(0xFF202124);
-    final Color contentColor =
-    isDarkMode ? Colors.white70 : const Color(0xFF888888);
-    final Color inputBackground =
-    isDarkMode ? const Color(0xFF2A2A2A) : const Color(0xFFF7F8FA);
-    final Color inputTextColor =
-    isDarkMode ? Colors.white : const Color(0xFF202124);
-    final Color hintColor =
-    isDarkMode ? Colors.white38 : const Color(0xFFAAAAAA);
-    final Color cancelTextColor =
-    isDarkMode ? Colors.white70 : const Color(0xFF555555);
-    final Color cancelBorderColor =
-    isDarkMode ? Colors.white24 : const Color(0xFFE1E4E8);
-    final Color disabledButtonColor =
-    isDarkMode ? const Color(0xFF3A3A3A) : const Color(0xFFE8EAED);
-
-    final TextEditingController controller = TextEditingController();
-
-    return showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      barrierColor: Colors.black.withOpacity(0.45),
-      builder: (dialogContext) {
-        return Dialog(
-          backgroundColor: dialogBackground,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-          ),
-          insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-          child: SingleChildScrollView(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: StatefulBuilder(
-                builder: (builderContext, setStateModal) {
-                  final bool isValid = controller.text.trim().isNotEmpty;
-
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '포기하시겠습니까?',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: titleColor,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '$penaltyPoints P가 차감됩니다.',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: contentColor,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: controller,
-                        autofocus: true,
-                        maxLines: 2,
-                        minLines: 2,
-                        textInputAction: TextInputAction.done,
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: inputTextColor,
-                        ),
-                        onChanged: (_) {
-                          setStateModal(() {});
-                        },
-                        decoration: InputDecoration(
-                          hintText: '포기 사유를 입력해주세요',
-                          hintStyle: TextStyle(
-                            color: hintColor,
-                            fontSize: 14,
-                          ),
-                          filled: true,
-                          fillColor: inputBackground,
-                          contentPadding: const EdgeInsets.all(12),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: BorderSide.none,
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: BorderSide.none,
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(14),
-                            borderSide: const BorderSide(
-                              color: Color(0xFF6FD0F1),
-                              width: 1.2,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: SizedBox(
-                              height: 44,
-                              child: OutlinedButton(
-                                onPressed: () {
-                                  Navigator.of(dialogContext).pop(null);
-                                },
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: cancelTextColor,
-                                  side: BorderSide(
-                                    color: cancelBorderColor,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                ),
-                                child: const Text(
-                                  '취소',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: SizedBox(
-                              height: 44,
-                              child: ElevatedButton(
-                                onPressed: isValid
-                                    ? () {
-                                  final String result =
-                                  controller.text.trim();
-                                  Navigator.of(dialogContext).pop(result);
-                                }
-                                    : null,
-                                style: ElevatedButton.styleFrom(
-                                  elevation: 0,
-                                  backgroundColor: const Color(0xFF6FD0F1),
-                                  disabledBackgroundColor: disabledButtonColor,
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                ),
-                                child: Text(
-                                  '포기하기 ($penaltyPoints P)',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ),
-        );
-      },
+  Future<String?> _showReasonInputDialog({required int penaltyPoints}) async {
+    String reason = '';
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final ink = dark ? Colors.white : const Color(0xFF202124);
+    final muted = dark ? Colors.white70 : const Color(0xFF84919C);
+    return showDialog<String>(context: context, barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, update) => Dialog(
+        backgroundColor: dark ? const Color(0xFF1E1E1E) : Colors.white,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24),
+        child: SingleChildScrollView(child: Padding(padding: const EdgeInsets.all(20),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text('학습을 포기할까요?', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: ink)),
+            const SizedBox(height: 6),
+            Text('$penaltyPoints P가 차감됩니다.', style: TextStyle(fontSize: 13, color: muted)),
+            const SizedBox(height: 14),
+            TextField(minLines: 2, maxLines: 3, maxLength: 500,
+                onChanged: (v) => update(() => reason = v.trim()),
+                style: TextStyle(fontSize: 14, color: ink),
+                decoration: InputDecoration(hintText: '포기 사유를 입력해주세요.', counterText: '', filled: true,
+                    fillColor: dark ? const Color(0xFF2A2A2A) : const Color(0xFFF4F6F8),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none))),
+            const SizedBox(height: 14),
+            Row(children: [
+              Expanded(child: TextButton(onPressed: () => Navigator.pop(ctx), child: Text('취소', style: TextStyle(color: muted)))),
+              const SizedBox(width: 8),
+              Expanded(child: FilledButton(onPressed: reason.isEmpty ? null : () => Navigator.pop(ctx, reason),
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF35B7E6), foregroundColor: Colors.white,
+                      minimumSize: const Size(0, 44), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
+                  child: const Text('포기하기'))),
+            ]),
+          ]),
+        )),
+      )),
     );
   }
 
+  // GPS 스트림과 별도 현재 위치 재조회로 화면 거리 갱신을 유지한다.
   void _initLocationTracking() {
-    if (_isSessionFinished ||
-        _isForceExited) {
-      return;
-    }
-
-    if (_targetLat == null ||
-        _targetLng == null ||
-        !_targetLat!.isFinite ||
-        !_targetLng!.isFinite ||
-        (_targetLat == 0.0 &&
-            _targetLng == 0.0)) {
-      return;
-    }
-
-    _positionStream?.cancel();
-
-    const LocationSettings locationSettings =
-    LocationSettings(
-      accuracy: LocationAccuracy.high,
-      distanceFilter: 5,
-    );
-
-    _positionStream =
-        Geolocator.getPositionStream(
-          locationSettings: locationSettings,
-        ).listen(
-              (Position position) async {
-            if (!mounted ||
-                _isSessionFinished ||
-                _isForceExited) {
-              return;
-            }
-
-            _lastPosition = position;
-
-            try {
-              await _checkLocationLogic(position);
-
-              if (!_isSessionFinished &&
-                  _isCalibrated &&
-                  !_isWaitingForArrival) {
-                await _checkLocationPermissionAndService();
-              }
-            } catch (e) {
-              debugPrint(
-                '위치 처리 오류: $e',
-              );
-            }
+    if (!mounted || _isSessionFinished || _isForceExited || _locationTrackingStopped) return;
+    if (!widget.freeStudy && (_targetLat == null || _targetLng == null)) return;
+    if (_positionStream == null && _isAppInForeground) {
+      final LocationSettings settings = Platform.isAndroid
+          ? AndroidSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+        distanceFilter: 0,
+        intervalDuration: const Duration(seconds: 2),
+        foregroundNotificationConfig: _plainLocationStream ? null :
+        const ForegroundNotificationConfig(
+          notificationTitle: 'STAY 학습 진행 중',
+          notificationText: '학습 장소 이탈을 확인합니다.',
+          notificationChannelName: 'STAY 위치 감시',
+          enableWakeLock: true,
+          setOngoing: true,
+        ),
+      )
+          : const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 0);
+      try {
+        _positionStream = Geolocator.getPositionStream(locationSettings: settings).listen(
+              (position) => unawaited(_processLocation(position)),
+          onError: (Object error) {
+            debugPrint('위치 스트림 오류: $error');
+            _plainLocationStream = true;
+            _scheduleLocationRetry();
           },
-          onError: (error) async {
-            debugPrint(
-              '위치 스트림 오류: $error',
-            );
-
-            if (!_isSessionFinished &&
-                _isCalibrated) {
-              await _failSessionForTampering(
-                '공부 중 GPS 위치 추적 중단',
-              );
-            }
-          },
-          cancelOnError: false,
+          onDone: _scheduleLocationRetry,
+          cancelOnError: true,
         );
+      } catch (e) {
+        debugPrint('위치 스트림 시작 오류: $e');
+        _plainLocationStream = true;
+        _scheduleLocationRetry();
+      }
+    }
+    _locationWatchdog ??= Timer.periodic(const Duration(seconds: 3), (_) {
+      unawaited(_pollLocation());
+    });
+    unawaited(_pollLocation());
+    // 서버 기록은 GPS 스트림과 분리해 네트워크 지연이 이탈 경보를 막지 않게 한다.
+    if (_locationTimer?.isActive == true) return;
+    _locationTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
+      if (!mounted || _isSessionFinished || _isForceExited) { timer.cancel(); return; }
+      if (_gpsCheckBusy) return;
+      _gpsCheckBusy = true;
+      try {
+        await _checkSessionIntegrity();
+        if (_isSessionFinished || !_isCalibrated || user == null || _sessionId == null) return;
+        _syncElapsedFromClock(rebuild: false);
+        await FirebaseFirestore.instance.collection('users').doc(user!.uid)
+            .collection('study_sessions').doc(_sessionId).update({
+          'heartbeat_at': FieldValue.serverTimestamp(),
+          'study_minutes': _elapsedSeconds ~/ 60,
+          'study_seconds': _elapsedSeconds,
+          'departure_count': _departureCounter,
+        }).timeout(const Duration(seconds: 8));
+      } catch (e) {
+        debugPrint('학습 기록 전송 지연: $e');
+        if (widget.forceMode && _isAppInForeground) {
+          await _failSessionForTampering('서버 연결 끊김 또는 응답 시간 초과');
+        }
+      } finally { _gpsCheckBusy = false; }
+    });
+  }
+
+  Future<void> _processLocation(Position position) async {
+    if (!mounted || _isSessionFinished || _locationTrackingStopped || _locationStreamBusy) return;
+    _locationStreamBusy = true;
+    try {
+      await _checkLocationLogic(position);
+    } catch (e) {
+      debugPrint('위치 처리 오류: $e');
+    } finally {
+      _locationStreamBusy = false;
+    }
+  }
+
+  Future<void> _pollLocation({bool force = false}) async {
+    if (!mounted || !_isAppInForeground || _isSessionFinished ||
+        _locationTrackingStopped || _locationPollBusy || _locationStreamBusy || _isInitializing) return;
+    if (!widget.freeStudy && (_targetLat == null || _targetLng == null)) return;
+    final last = _lastLocationUpdate;
+    if (!force && last != null && DateTime.now().difference(last).inSeconds < 6) return;
+    _locationPollBusy = true;
+    try {
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.bestForNavigation,
+        timeLimit: const Duration(seconds: 8),
+      );
+      await _processLocation(position);
+    } catch (e) {
+      debugPrint('GPS 현재 위치 재조회 실패: $e');
+      if (mounted && !_isSessionFinished && !_locationTrackingStopped &&
+          (_lastLocationUpdate == null || DateTime.now().difference(_lastLocationUpdate!).inSeconds >= 12)) {
+        setState(() => _locationUnavailable = true);
+      }
+    } finally {
+      _locationPollBusy = false;
+    }
+  }
+
+  void _scheduleLocationRetry() {
+    final old = _positionStream;
+    _positionStream = null;
+    old?.cancel();
+    if (!mounted || _isSessionFinished || _isForceExited || _locationTrackingStopped) return;
+    _locationRetryTimer?.cancel();
+    _locationRetryTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted && !_isSessionFinished && _isAppInForeground && !_locationTrackingStopped) {
+        _initLocationTracking();
+        unawaited(_pollLocation(force: true));
+      }
+    });
+  }
+
+  Future<void> _notifyDeparture() async {
+    if (_departureNotificationSent || _isSessionFinished) return;
+    _departureNotificationSent = true;
+    try {
+      await _notifications.show(9998, 'STAY 위치 이탈 경고',
+          '학습 장소에서 100m 이상 벗어났습니다. 앱으로 돌아와 주세요.',
+          const NotificationDetails(android: AndroidNotificationDetails(
+            'stay_departure_alarm_v2', '학습 장소 이탈 경고',
+            channelDescription: '학습 장소 이탈 시 알림',
+            importance: Importance.max, priority: Priority.high,
+            playSound: true, enableVibration: true,
+            category: AndroidNotificationCategory.alarm,
+          )));
+    } catch (e) { debugPrint('이탈 알림 오류: $e'); }
   }
 
   // 1. 포인트 체크 후 액션 수행 (미루기/포기 통합 로직)
+  Future<bool> _payWithTopUp(int cost) async {
+    if (user == null) return false;
+    final ref = FirebaseFirestore.instance.collection('users').doc(user!.uid).collection('user_profile').doc('current');
+    try {
+      while (mounted && !_isSessionFinished) {
+        final paid = await FirebaseFirestore.instance.runTransaction<bool>((tx) async {
+          final snap = await tx.get(ref);
+          final balance = int.tryParse(snap.data()?['point']?.toString() ?? '') ?? 0;
+          if (balance < cost) return false;
+          tx.set(ref, {'point': balance - cost}, SetOptions(merge: true));
+          return true;
+        });
+        if (paid) return true;
+        if (!mounted) return false;
+        final consent = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+          title: const Text('포인트 부족'),
+          content: Text('$cost P가 필요합니다. 광고 1회 완료 시 100P를 충전합니다.'),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('광고 보기 (+100P)'))],
+        ));
+        if (consent != true || !mounted) return false;
+        if (!await _watchRewardedAd()) { _showSnack('광고를 완료하지 못했습니다.'); return false; }
+        await ref.set({'point': FieldValue.increment(100)}, SetOptions(merge: true));
+      }
+    } catch (e) { if (mounted) _showSnack('포인트 처리 실패: $e'); }
+    return false;
+  }
+
   Future<void> _checkPointsAndExecute(int requiredPoints, Function onSuccess) async {
-    final currentPoints = await _getCurrentPoints();
-    if (currentPoints >= requiredPoints) {
-      onSuccess();
-    } else {
-      _showNeedPointDialog(requiredPoint: requiredPoints, onAction: onSuccess);
-    }
+    if (await _payWithTopUp(requiredPoints) && mounted) await onSuccess();
   }
 
 
 // 중도 해제 버튼을 눌렀을 때 실행되는 함수
   Future<void> _onCancelBeforeStart() async {
-    if (_isSessionFinished) return;
-
-    final reason =
-    await _showReasonInputDialog(
-      penaltyPoints: 200,
-    );
-
-    if (reason == null) return;
-
-    await _checkPointsAndExecute(
-      200,
-          () async {
-        await _updateUserPoints(-200);
-
-        await _forceFailSession(
-          "시작 전 포기: $reason",
-          pointDeduction: -200,
-        );
-      },
-    );
+    if (_isSessionFinished || _isPausedByAction || !mounted) return;
+    if (widget.freeStudy && !_isCalibrated) {
+      _isSessionFinished = true;
+      _forceCleanupAll();
+      if (mounted) Navigator.of(context).pop(false);
+      return;
+    }
+    await _giveUpFromLocation();
   }
 
-
-  Future<void> _forceFailSession(
-      String reason, {
-        required int pointDeduction,
-      }) async {
-    if (user == null || _isSessionFinished) {
-      return;
-    }
-
-    _isSessionFinished = true;
-
+  // 포기 사유, 차감 및 실패 기록을 하나의 트랜잭션으로 처리한다.
+  Future<void> _giveUpFromLocation() async {
+    if (!mounted || _isSessionFinished || _isPausedByAction ||
+        user == null || _sessionId == null) return;
+    final pageRoute = ModalRoute.of(context);
+    final wasAlarm = _isAlarmRunning;
+    final wasRunning = _isTimerRunning;
+    setState(() => _isPausedByAction = true);
+    _pauseStudyTimer();
     _stopAlarm();
-    _mainTimer?.cancel();
-    _mainTimer = null;
-    _snoozeTimer?.cancel();
-    _snoozeTimer = null;
-
-    await _cancelTimerNotification();
-
-    // DB에 실패 상태 및 포기 사유 저장
-    await _saveSessionResult(
-      true,
-      reason,
-    );
-
-    _forceCleanupAll();
-
-    if (mounted) {
-      Navigator.of(context).pop(false);
-    }
-  }  // 광고 시청 후 포인트 2배 적립 함수
-
-  Future<void> _checkLocationLogic(Position position) async {
-    if (_isForceExited || _isSessionFinished) {
-      return;
-    }
-
-    _lastPosition = position;
-
-    // ============================================================
-    // ① 아직 지정 장소에 도착하지 않은 상태
-    // 메인 화면에서 전달받은 _targetLat / _targetLng와 비교
-    // ============================================================
-
-    if (!_isCalibrated) {
-      if (_targetLat == null ||
-          _targetLng == null ||
-          !_targetLat!.isFinite ||
-          !_targetLng!.isFinite ||
-          (_targetLat == 0.0 && _targetLng == 0.0)) {
-        return;
-      }
-
-      final double targetDistance = Geolocator.distanceBetween(
-        _targetLat!,
-        _targetLng!,
-        position.latitude,
-        position.longitude,
-      );
-
-      if (mounted) {
-        setState(() {
-          _movementDistance = targetDistance;
-          _isWaitingForArrival = targetDistance > 10.0;
-          _isTimerRunning = false;
+    bool finished = false;
+    try {
+      final reason = await _showReasonInputDialog(penaltyPoints: 200);
+      if (!mounted || _isSessionFinished || reason == null || reason.trim().isEmpty) return;
+      final account = FirebaseFirestore.instance.collection('users').doc(user!.uid);
+      final profile = account.collection('user_profile').doc('current');
+      final session = account.collection('study_sessions').doc(_sessionId!);
+      final schedule = account.collection('schedules').doc(_sessionId!);
+      final now = DateTime.now();
+      final beforeArrival = !_isCalibrated;
+      while (mounted && !_isSessionFinished) {
+        final paid = await FirebaseFirestore.instance.runTransaction<bool>((tx) async {
+          final existing = await tx.get(session);
+          final balanceDoc = await tx.get(profile);
+          final scheduleDoc = await tx.get(schedule);
+          if (existing.data()?['location_give_up_paid'] == true) return true;
+          final data = balanceDoc.data();
+          final balance = int.tryParse((data?['point'] ?? data?['points'] ?? 0).toString()) ?? 0;
+          if (balance < 200) return false;
+          tx.set(profile, {'point': balance - 200, 'points': balance - 200,
+            'updated_at': FieldValue.serverTimestamp()}, SetOptions(merge: true));
+          tx.set(session, {
+            'schedule_id': _sessionId, 'date': dateKey, 'subject': _activeTitle,
+            'place_name': widget.placeName ?? '',
+            'start_time': (_sessionStartTime ?? now.subtract(Duration(seconds: _elapsedSeconds))).toIso8601String(),
+            'end_time': now.toIso8601String(), 'stop_time': now.toIso8601String(),
+            'study_seconds': _elapsedSeconds, 'study_minutes': _elapsedSeconds ~/ 60,
+            'departure_count': _departureCounter, 'arrival_verified': !beforeArrival,
+            'is_success': false, 'is_failed': true, 'give_up_reason': reason.trim(),
+            'end_reason': beforeArrival ? '시작 전 포기' : '위치 이탈 포기',
+            'location_give_up_paid': true, 'penalty_points': 200,
+            'heartbeat_at': FieldValue.serverTimestamp(),
+            'created_at': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+          if (scheduleDoc.exists) {
+            tx.set(schedule, {'status': 'failed', 'is_failed': true,
+              'timer_started': true, 'give_up_reason': reason.trim(),
+              'updated_at': FieldValue.serverTimestamp()}, SetOptions(merge: true));
+          }
+          return true;
+        });
+        if (paid) {
+          finished = true;
+          _isSessionFinished = true;
+          final warning = _locationWarningRoute;
+          _locationWarningRoute = null;
+          _forceCleanupAll();
+          if (warning != null && warning.isActive) warning.navigator?.removeRoute(warning);
+          if (mounted && pageRoute != null && pageRoute.isActive) {
+            pageRoute.navigator?.removeRoute(pageRoute, false);
+          }
+          return;
+        }
+        if (!mounted) return;
+        final consent = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+          title: const Text('포인트 부족'),
+          content: const Text('200P가 필요합니다. 광고 1회 완료 시 100P가 충전됩니다.'),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('광고 보기 (+100P)'))],
+        ));
+        if (consent != true || !mounted) return;
+        if (!await _watchRewardedAd()) { if (mounted) _showSnack('광고를 완료하지 못했습니다.'); return; }
+        await FirebaseFirestore.instance.runTransaction((tx) async {
+          final snap = await tx.get(profile);
+          final data = snap.data();
+          final balance = int.tryParse((data?['point'] ?? data?['points'] ?? 0).toString()) ?? 0;
+          tx.set(profile, {'point': balance + 100, 'points': balance + 100}, SetOptions(merge: true));
         });
       }
+    } catch (e) {
+      if (mounted) _showSnack('학습 포기 처리 실패. 다시 시도해 주세요.');
+      debugPrint('위치 포기 처리 오류: $e');
+    } finally {
+      if (!finished && mounted && !_isSessionFinished) {
+        setState(() => _isPausedByAction = false);
+        if (wasAlarm) _startAlarm();
+        else if (wasRunning) _startStudyTimer();
+        unawaited(_pollLocation(force: true));
+      }
+    }
+  }
 
-      debugPrint(
-        '지정 장소와 현재 GPS 거리: '
-            '${targetDistance.toStringAsFixed(1)}m',
+  Future<void> _checkLocationLogic(Position position) async {
+    if (!mounted || _isForceExited || _isSessionFinished || _locationTrackingStopped) return;
+    if (!position.latitude.isFinite || !position.longitude.isFinite ||
+        position.latitude.abs() > 90 || position.longitude.abs() > 180 ||
+        DateTime.now().difference(position.timestamp).inSeconds > 30) {
+      if (_lastLocationUpdate == null || DateTime.now().difference(_lastLocationUpdate!).inSeconds >= 12) {
+        setState(() => _locationUnavailable = true);
+      }
+      return;
+    }
+    final previous = _lastPosition;
+    if (previous != null && position.timestamp.isBefore(previous.timestamp)) return;
+    _lastPosition = position;
+    if (widget.freeStudy && !_isCalibrated) { _targetLat = position.latitude; _targetLng = position.longitude; }
+    if (_targetLat == null || _targetLng == null) return;
+    // 최초 도착 지점이 아닌 지정된 학습 장소를 계속 기준으로 사용한다.
+    // 자유 학습의 경우 최초 GPS 위치가 _targetLat/_targetLng에 저장된다.
+    final distance = Geolocator.distanceBetween(
+        _targetLat!, _targetLng!,
+        position.latitude, position.longitude);
+    setState(() {
+      _movementDistance = distance;
+      _lastLocationUpdate = position.timestamp;
+      _locationUnavailable = false;
+      _isInitializing = false;
+    });
+    // 광고/포인트 처리 중에도 거리는 표시하되 기존 경고·결제 상태는 건드리지 않는다.
+    if (_isPausedByAction) return;
+
+    // 미루기 중에도 GPS를 계속 확인한다. 100m 이내이면 아래의
+    // 도착/복귀 로직이 즉시 스톱워치를 시작한다.
+    // 10분이 지났고 여전히 밖이면 기존 위치 이탈 경고를 다시 표시한다.
+    if (_isSnoozing && distance > _allowedRadius &&
+        _snoozeDeadline != null &&
+        !DateTime.now().isBefore(_snoozeDeadline!)) {
+      _snoozeTimer?.cancel();
+      _snoozeTimer = null;
+      _snoozeDeadline = null;
+      setState(() {
+        _isSnoozing = false;
+        _snoozeRemainingSeconds = 0;
+      });
+      _outOfRangeStartedAt = DateTime.now().subtract(
+        const Duration(seconds: _locationAlarmDelaySeconds),
       );
-
-      // ==========================================================
-      // ★ 지정 장소 도착
-      // 현재 핸드폰 GPS를 "최초 기준 위치"로 저장
-      // ==========================================================
-
-      if (targetDistance <= 10.0) {
-        // 도착 전 타이머는 항상 중지
-        _mainTimer?.cancel();
-        _mainTimer = null;
-        _isTimerRunning = false;
-
-        // 현재 핸드폰 GPS를 기준점으로 확정
-        _calibratedLat = position.latitude;
-        _calibratedLng = position.longitude;
-        _isCalibrated = true;
-
+    }
+    if (!_isCalibrated) {
+      if (distance <= _allowedRadius) {
+        await _startArrivalAndTimer(position);
+      } else {
+        _isWaitingForArrival = true;
+        _pauseStudyTimer();
+        if (!_isSnoozing) _startAlarmAndDialog();
+      }
+      return;
+    }
+    if (distance <= _allowedRadius) {
+      if (_isAlarmRunning || _isSnoozing || !_isTimerRunning || _isDepartureDialogShowing) {
+        _handleReturnToArea();
+      } else {
         _outOfRangeStartedAt = null;
         _outStartTime = null;
         _outOfRangeSeconds = 0;
-
-        // 기존 알람 완전히 중지
-        _stopAlarm();
-
-        _alarmLoopTimer?.cancel();
-        _alarmLoopTimer = null;
-
-        _alarmRepeatTimer?.cancel();
-        _alarmRepeatTimer = null;
-
-        // 기존 위치 이탈 팝업이 열려 있으면 닫기
-        if (_isDepartureDialogShowing ||
-            _isLocationDialogShowing) {
-          if (mounted &&
-              Navigator.of(
-                context,
-                rootNavigator: true,
-              ).canPop()) {
-            Navigator.of(
-              context,
-              rootNavigator: true,
-            ).pop();
-          }
-        }
-
-        _isDepartureDialogShowing = false;
-        _isLocationDialogShowing = false;
-
-        _isAlarmRunning = false;
-        _isAlarmPlaying = false;
-        _isWaitingForArrival = false;
-        _isPausedByAction = false;
-
-        if (mounted) {
-          setState(() {
-            _movementDistance = 0.0;
-            _isWaitingForArrival = false;
-            _isTimerRunning = false;
-            _isAlarmRunning = false;
-            _isAlarmPlaying = false;
-          });
-        }
-
-        debugPrint(
-          '===== 최초 도착 기준 GPS 확정 =====\n'
-              'lat=$_calibratedLat\n'
-              'lng=$_calibratedLng',
-        );
-
-        // 도착한 순간부터 공부 타이머 시작
-        if (!_isSessionFinished &&
-            !_isSnoozing &&
-            !_isPausedByAction) {
-          _startStudyTimer();
-        }
-
-        return;
       }
-
-      // ==========================================================
-      // ★ 아직 지정 장소에 도착하지 않음
-      // 타이머 시작 금지
-      // ==========================================================
-
-      _mainTimer?.cancel();
-      _mainTimer = null;
-      _isTimerRunning = false;
-
-      // 알람 + 기존 선택창 표시
-      if (!_isSessionFinished &&
-          !_isDepartureDialogShowing &&
-          !_isSnoozing &&
-          !_isPausedByAction) {
-        _startAlarm();
-        _showPointActionDialog();
-      }
-
       return;
     }
-
-    // ============================================================
-    // ② 최초 도착 이후
-    //
-    // ★ 메인에서 받은 위치값은 더 이상 사용하지 않음
-    // ★ 최초 도착 순간의 핸드폰 GPS를 기준점으로 사용
-    // ============================================================
-
-    if (!_calibratedLat.isFinite ||
-        !_calibratedLng.isFinite ||
-        (_calibratedLat == 0.0 &&
-            _calibratedLng == 0.0)) {
-      return;
-    }
-
-    final double distanceFromBaseline =
-    Geolocator.distanceBetween(
-      _calibratedLat,
-      _calibratedLng,
-      position.latitude,
-      position.longitude,
-    );
-
-    if (mounted) {
-      setState(() {
-        _movementDistance = distanceFromBaseline;
-      });
-    }
-
-    debugPrint(
-      '최초 도착 GPS 기준 현재 거리: '
-          '${distanceFromBaseline.toStringAsFixed(1)}m',
-    );
-
-    // ============================================================
-    // ③ 기준점에서 100m 이내
-    // ============================================================
-
-    if (distanceFromBaseline <= _allowedRadius) {
-      _outOfRangeStartedAt = null;
-      _outStartTime = null;
-      _outOfRangeSeconds = 0;
-
-      // 알람 즉시 중지
-      _stopAlarm();
-
-      _alarmLoopTimer?.cancel();
-      _alarmLoopTimer = null;
-
-      _alarmRepeatTimer?.cancel();
-      _alarmRepeatTimer = null;
-
-      // 열려 있는 위치 이탈 팝업 제거
-      if (_isDepartureDialogShowing ||
-          _isLocationDialogShowing) {
-        if (mounted &&
-            Navigator.of(
-              context,
-              rootNavigator: true,
-            ).canPop()) {
-          Navigator.of(
-            context,
-            rootNavigator: true,
-          ).pop();
-        }
-      }
-
-      _isDepartureDialogShowing = false;
-      _isLocationDialogShowing = false;
-
-      if (mounted) {
-        setState(() {
-          _isAlarmRunning = false;
-          _isAlarmPlaying = false;
-          _isWaitingForArrival = false;
-        });
-      }
-
-      // 다시 들어왔으면 타이머 재시작
-      if (!_isTimerRunning &&
-          !_isSessionFinished &&
-          !_isSnoozing &&
-          !_isPausedByAction) {
-        _startStudyTimer();
-      }
-
-      return;
-    }
-
-    // ============================================================
-    // ④ 기준점에서 100m 초과
-    // ============================================================
-
     _outOfRangeStartedAt ??= DateTime.now();
-    _outStartTime ??= _outOfRangeStartedAt;
-
-    _outOfRangeSeconds = DateTime.now()
-        .difference(_outOfRangeStartedAt!)
-        .inSeconds;
-
-    debugPrint(
-      '최초 도착 기준 100m 이탈 상태: '
-          '$_outOfRangeSeconds초',
-    );
-
-    // ============================================================
-    // ★ 40초 이상 이탈
-    // ============================================================
-
-    if (_outOfRangeSeconds >= 40) {
-      _mainTimer?.cancel();
-      _mainTimer = null;
-
-      if (mounted) {
-        setState(() {
-          _isTimerRunning = false;
-        });
-      }
-
-      // 미루기 중에는 팝업/알람 새로 띄우지 않음
-      if (_isSnoozing ||
-          _isPausedByAction ||
-          _isSessionFinished) {
-        return;
-      }
-
-      // 이미 팝업이 떠 있으면 중복 생성하지 않음
-      if (!_isDepartureDialogShowing) {
-        _startAlarm();
-        _showPointActionDialog();
-      }
+    _outOfRangeSeconds = DateTime.now().difference(_outOfRangeStartedAt!).inSeconds;
+    if (_outOfRangeSeconds >= _locationAlarmDelaySeconds && !_isSnoozing) {
+      if (!_isAlarmRunning) _departureCounter++;
+      _startAlarmAndDialog();
     }
   }
 
@@ -1621,6 +1508,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   Future<void> _saveSessionResult(bool isFailed, String reason) async {
+    _syncElapsedFromClock(rebuild: false);
     final uid = user?.uid ?? FirebaseAuth.instance.currentUser?.uid;
     if (uid == null || _sessionId == null) return;
 
@@ -1652,7 +1540,9 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       'distance_from_home': _movementDistance.toInt(), // 집/기준점과의 거리
       'departure_count': _departureCounter,          // 자리 이탈 횟수
       'arrival_verified': _isCalibrated,             // 도착 여부
-      'is_success': !isFailed,                       // 성공 여부
+      'is_success': !isFailed,
+      'study_seconds': _elapsedSeconds,
+      'heartbeat_at': FieldValue.serverTimestamp(),                       // 성공 여부
       'is_failed': isFailed,                         // 실패 여부
       'stop_time': isFailed ? endTimeStr : null,     // 중단 시간
       'give_up_reason': isFailed ? reason : '',      // 포기/실패 이유
@@ -1976,8 +1866,82 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
 
 
+  Future<void> _enterCameraMode() async {
+    if (!mounted || _isSessionFinished || _isNavigating || !_isTimerRunning ||
+        !_isCalibrated || _isSnoozing || _isAlarmRunning || _isPausedByAction || user == null) return;
+    _isNavigating = true;
+    const blue = Color(0xFF38BDF8);
+    final selected = await showDialog<bool>(context: context, barrierDismissible: false,
+        builder: (ctx) => Dialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+          child: Padding(padding: const EdgeInsets.all(24), child: Column(
+            mainAxisSize: MainAxisSize.min, children: [
+            Container(width: 72, height: 72, decoration: BoxDecoration(color: blue.withOpacity(.12), borderRadius: BorderRadius.circular(24)), child: const Icon(Icons.videocam_rounded, color: blue, size: 36)),
+            const SizedBox(height: 18),
+            const Text('강제 모드 시작', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            const Text('지금까지의 학습 시간을 그대로 이어갑니다.', textAlign: TextAlign.center),
+            const SizedBox(height: 20),
+            Container(width: double.infinity, padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: blue.withOpacity(.08), borderRadius: BorderRadius.circular(16)), child: const Column(children: [
+              ListTile(dense: true, leading: Icon(Icons.timer_outlined, color: blue), title: Text('강제 모드 최소 1시간 학습')),
+              ListTile(dense: true, leading: Icon(Icons.lock_outline, color: blue), title: Text('일반 모드 복귀 불가')),
+              ListTile(dense: true, leading: Icon(Icons.warning_amber_rounded, color: blue), title: Text('1시간 미만 종료 시 500P 차감')),
+            ])),
+            const SizedBox(height: 20),
+            SizedBox(width: double.infinity, height: 52, child: FilledButton(onPressed: () => Navigator.pop(ctx, true), style: FilledButton.styleFrom(backgroundColor: blue, foregroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))), child: const Text('강제 모드 시작', style: TextStyle(fontWeight: FontWeight.bold)))),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('취소')),
+          ],
+          )),
+        ));
+    if (!mounted) return;
+    if (selected != true || _isSessionFinished || !_isTimerRunning || _isAlarmRunning || _isPausedByAction || _movementDistance > _allowedRadius) {
+      _isNavigating = false; return;
+    }
+    _isSessionFinished = true;
+    _forceCleanupAll();
+    final result = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => CameraTimerPage(
+      sessionId: _sessionId, initialLat: _calibratedLat, initialLng: _calibratedLng,
+      durationMinutes: 0, title: _activeTitle, forceMode: true,
+      priorStudySeconds: _elapsedSeconds, priorDepartures: _departureCounter,
+      priorStartedAt: _sessionStartTime, preserveBaseline: true,
+    )));
+    if (mounted) Navigator.of(context).pop(result == true);
+  }
+
+  void _syncElapsedFromClock({bool rebuild = true}) {
+    if (!_isTimerRunning || _studySegmentStartedAt == null) return;
+
+    final int updatedSeconds = _studySegmentBaseSeconds +
+        DateTime.now().difference(_studySegmentStartedAt!).inSeconds;
+    if (updatedSeconds <= _elapsedSeconds) return;
+
+    _elapsedSeconds = updatedSeconds;
+    _timeLeft = _formatTime(_elapsedSeconds);
+    _progress = (_elapsedSeconds % 3600) / 3600;
+
+    if (rebuild && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _startStudyTicker() {
+    _mainTimer?.cancel();
+    _mainTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted ||
+          !_isTimerRunning ||
+          _isSessionFinished ||
+          _isPausedByAction ||
+          _isSnoozing) {
+        timer.cancel();
+        return;
+      }
+      _syncElapsedFromClock();
+    });
+  }
+
   void _startStudyTimer() {
-    if (_isSessionFinished ||
+    if (!mounted ||
+        _isSessionFinished ||
         _isTimerRunning ||
         _isWaitingForArrival ||
         !_isCalibrated ||
@@ -1986,80 +1950,15 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       return;
     }
 
-    final int totalSeconds =
-        _targetMinutes * 60;
-
-    if (totalSeconds <= 0) {
-      return;
-    }
-
     _mainTimer?.cancel();
+    _sessionStartTime ??= DateTime.now();
+    _studySegmentBaseSeconds = _elapsedSeconds;
+    _studySegmentStartedAt = DateTime.now();
 
-    _isTimerRunning = true;
-
-    if (_sessionStartTime == null) {
-      _sessionStartTime = DateTime.now();
-    }
-
-    if (mounted) {
-      setState(() {
-        _isTimerRunning = true;
-      });
-    }
-
-    _showTimerNotification();
-
-    _mainTimer = Timer.periodic(
-      const Duration(seconds: 1),
-          (timer) async {
-        if (!mounted) {
-          timer.cancel();
-          _isTimerRunning = false;
-          return;
-        }
-
-        if (_isSessionFinished ||
-            _isWaitingForArrival ||
-            !_isCalibrated ||
-            _isSnoozing ||
-            _isPausedByAction) {
-          timer.cancel();
-          _isTimerRunning = false;
-
-          await _cancelTimerNotification();
-
-          return;
-        }
-
-        if (_remainingSeconds <= 0) {
-          timer.cancel();
-          _mainTimer = null;
-          _isTimerRunning = false;
-
-          await _cancelTimerNotification();
-
-          if (!_isSessionFinished) {
-            await _showSuccessDialog();
-          }
-
-          return;
-        }
-
-        setState(() {
-          _remainingSeconds--;
-          _elapsedSeconds++;
-
-          _timeLeft =
-              _formatTime(_remainingSeconds);
-
-          _progress =
-              (_remainingSeconds / totalSeconds)
-                  .clamp(0.0, 1.0);
-        });
-
-        await _showTimerNotification();
-      },
-    );
+    setState(() => _isTimerRunning = true);
+    unawaited(_showStudyNotification());
+    if (_isAppInForeground || widget.forceMode) _startStudyTicker();
+    unawaited(_saveTimerState());
   }
 
   void _startAlarm() {
@@ -2122,399 +2021,154 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   void _showPointActionDialog() {
-    if (_isDepartureDialogShowing ||
-        _isSessionFinished ||
-        _isSnoozing ||
-        !mounted) {
-      return;
-    }
-
+    if (!mounted || _isDepartureDialogShowing || _isSessionFinished ||
+        _isSnoozing || _isNavigatingToArrival || _isPausedByAction) return;
     _isDepartureDialogShowing = true;
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) {
-        return PopScope(
-          canPop: false,
-          child: AlertDialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24),
-            ),
-            title: const Row(
-              children: [
-                Icon(
-                  Icons.warning_amber_rounded,
-                  color: Colors.redAccent,
-                  size: 28,
-                ),
-                SizedBox(width: 10),
-                Text(
-                  '위치 이탈 경고!',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-            content: Text(
-              _isWaitingForArrival
-                  ? '지정된 공부 장소에 도착하지 않았습니다.\n'
-                  '장소에 도착하면 자동으로 공부가 시작됩니다.'
-                  : '최초 도착 기준 위치에서 100m 이상 벗어났습니다.\n'
-                  '공부 장소로 돌아가거나 아래에서 선택해주세요.',
-              style: const TextStyle(
-                fontSize: 14,
-                height: 1.5,
-              ),
-            ),
-            actions: [
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: pointColor,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 13,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                  onPressed: () async {
-                    if (_isSessionFinished) return;
-
-                    final int points =
-                    await _getCurrentPoints();
-
-                    if (!mounted ||
-                        _isSessionFinished) {
-                      return;
-                    }
-
-                    if (points >= 50) {
-                      await _updateUserPoints(-50);
-
-                      if (ctx.mounted) {
-                        Navigator.pop(ctx);
-                      }
-
-                      _isDepartureDialogShowing = false;
-
-                      _stopAlarm();
-
-                      await _startMiniTimer();
-
-                      return;
-                    }
-
-                    if (ctx.mounted) {
-                      Navigator.pop(ctx);
-                    }
-
-                    _isDepartureDialogShowing = false;
-
-                    _isPausedByAction = true;
-                    _stopAlarm();
-
-                    final bool adSuccess =
-                    await _watchRewardedAd();
-
-                    if (!mounted) return;
-
-                    _isPausedByAction = false;
-
-                    if (!adSuccess) {
-                      _showSnack(
-                        '광고 시청에 실패했습니다.',
-                      );
-
-                      if (!_isSessionFinished &&
-                          !_isDepartureDialogShowing) {
-                        _startAlarm();
-                        _showPointActionDialog();
-                      }
-
-                      return;
-                    }
-
-                    await _forceFailSession(
-                      '포인트 부족으로 광고 시청 후 종료',
-                      pointDeduction: 0,
-                    );
-                  },
-                  child: const Text(
-                    '10분 미루기 (-50P)',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-
-              const SizedBox(height: 8),
-
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.redAccent,
-                    side: const BorderSide(
-                      color: Colors.redAccent,
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 13,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                  onPressed: () async {
-                    if (_isSessionFinished) return;
-
-                    final int points =
-                    await _getCurrentPoints();
-
-                    if (!mounted ||
-                        _isSessionFinished) {
-                      return;
-                    }
-
-                    if (points >= 200) {
-                      await _updateUserPoints(-200);
-
-                      if (ctx.mounted) {
-                        Navigator.pop(ctx);
-                      }
-
-                      _isDepartureDialogShowing = false;
-
-                      _stopAlarm();
-
-                      await _forceFailSession(
-                        '위치 이탈 후 사용자 포기',
-                        pointDeduction: -200,
-                      );
-
-                      return;
-                    }
-
-                    if (ctx.mounted) {
-                      Navigator.pop(ctx);
-                    }
-
-                    _isDepartureDialogShowing = false;
-
-                    _isPausedByAction = true;
-                    _stopAlarm();
-
-                    final bool adSuccess =
-                    await _watchRewardedAd();
-
-                    if (!mounted) return;
-
-                    _isPausedByAction = false;
-
-                    if (!adSuccess) {
-                      _showSnack(
-                        '광고 시청에 실패했습니다.',
-                      );
-
-                      if (!_isSessionFinished &&
-                          !_isDepartureDialogShowing) {
-                        _startAlarm();
-                        _showPointActionDialog();
-                      }
-
-                      return;
-                    }
-
-                    await _forceFailSession(
-                      '포인트 부족으로 광고 시청 후 종료',
-                      pointDeduction: 0,
-                    );
-                  },
-                  child: const Text(
-                    '포기하기 (-200P)',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
+    final waiting = _isWaitingForArrival;
+    showDialog<void>(context: context, barrierDismissible: false,
+      barrierColor: Colors.black.withOpacity(0.48), builder: (ctx) {
+        _locationWarningRoute = ModalRoute.of(ctx);
+        final dark = Theme.of(ctx).brightness == Brightness.dark;
+        final ink = dark ? Colors.white : const Color(0xFF202124);
+        final muted = dark ? Colors.white70 : const Color(0xFF84919C);
+        const blue = Color(0xFF35B7E6);
+        return PopScope(canPop: false, child: Dialog(
+          backgroundColor: dark ? const Color(0xFF1E1E1E) : Colors.white,
+          surfaceTintColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          child: Padding(padding: const EdgeInsets.all(20), child: Column(
+            mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Icon(Icons.location_on_outlined, color: blue, size: 30),
+            const SizedBox(height: 10),
+            Text(waiting ? '지정 장소에 도착해주세요' : '학습 장소로 돌아와 주세요',
+                textAlign: TextAlign.center, style: TextStyle(color: ink, fontSize: 18, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            Text(widget.placeName?.trim().isNotEmpty == true ? widget.placeName!.trim() : '지정된 학습 장소',
+                textAlign: TextAlign.center, style: TextStyle(color: muted, fontSize: 13)),
+            const SizedBox(height: 10),
+            Text(waiting ? '100m 이내 도착 시 학습이 시작됩니다.' : '100m 이내 복귀 시 학습이 이어집니다.',
+                textAlign: TextAlign.center, style: TextStyle(color: muted, fontSize: 12)),
+            const SizedBox(height: 20),
+            FilledButton(onPressed: () async {
+              if (_isSessionFinished || _isPausedByAction) return;
+              setState(() => _isPausedByAction = true);
+              _stopAlarm();
+              bool paid = false;
+              try { paid = await _payWithTopUp(50); }
+              finally { if (mounted) setState(() => _isPausedByAction = false); }
+              if (!mounted || _isSessionFinished) return;
+              if (!paid) { _startAlarm(); return; }
+              if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
+                final route = ModalRoute.of(ctx);
+                if (route != null && route.isActive) route.navigator?.removeRoute(route);
+              }
+              await _startMiniTimer();
+            }, style: FilledButton.styleFrom(backgroundColor: blue, foregroundColor: Colors.white,
+                minimumSize: const Size(0, 46), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
+                child: const Text('10분 미루기 (-50P)')),
+            const SizedBox(height: 6),
+            TextButton(onPressed: _giveUpFromLocation,
+                child: const Text('학습 포기하기 (-200P)', style: TextStyle(color: Colors.redAccent))),
+          ],
+          )),
+        ));
       },
     ).then((_) {
       _isDepartureDialogShowing = false;
+      _locationWarningRoute = null;
     });
   }
 
-
   Future<void> _startMiniTimer() async {
+    if (!mounted || _isSessionFinished) return;
     _snoozeTimer?.cancel();
-
-    _mainTimer?.cancel();
-    _mainTimer = null;
-
-    _isTimerRunning = false;
-
-    await _cancelTimerNotification();
-
+    _pauseStudyTimer();
     _stopAlarm();
 
     _outOfRangeStartedAt = null;
     _outStartTime = null;
     _outOfRangeSeconds = 0;
+    _snoozeDeadline = DateTime.now().add(const Duration(minutes: 10));
 
-    _isSnoozing = true;
-    _snoozeRemainingSeconds = 600;
+    setState(() {
+      _isPausedByAction = false;
+      _isSnoozing = true;
+      _snoozeRemainingSeconds = 600;
+      _isTimerRunning = false;
+    });
 
-    if (mounted) {
-      setState(() {
-        _isSnoozing = true;
-        _snoozeRemainingSeconds = 600;
-        _isTimerRunning = false;
-      });
-    }
-
-    _snoozeTimer = Timer.periodic(
-      const Duration(seconds: 1),
-          (timer) async {
-        if (!mounted ||
-            _isSessionFinished) {
-          timer.cancel();
-          _snoozeTimer = null;
-          return;
-        }
-
-        if (_snoozeRemainingSeconds > 0) {
-          setState(() {
-            _snoozeRemainingSeconds--;
-          });
-          return;
-        }
-
+    // 미루기 화면에서도 기존 위치 스트림/재조회가 계속 작동한다.
+    // 앱이 일시 정지되어도 실제 종료 시각을 기준으로 남은 시간을 계산한다.
+    _snoozeTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _isSessionFinished || !_isSnoozing) {
         timer.cancel();
-        _snoozeTimer = null;
+        if (identical(_snoozeTimer, timer)) _snoozeTimer = null;
+        return;
+      }
+      _refreshSnoozeClock();
+    });
+    _initLocationTracking();
+    unawaited(_pollLocation(force: true));
+  }
 
-        if (_isSessionFinished) return;
-
-        _isSnoozing = false;
-
-        if (mounted) {
-          setState(() {
-            _isSnoozing = false;
-            _snoozeRemainingSeconds = 0;
-            _isTimerRunning = false;
-          });
-        }
-
-        try {
-          final Position position =
-          await Geolocator.getCurrentPosition(
-            desiredAccuracy:
-            LocationAccuracy.bestForNavigation,
-            timeLimit:
-            const Duration(seconds: 10),
-          );
-
-          if (!mounted ||
-              _isSessionFinished) {
-            return;
-          }
-
-          _lastPosition = position;
-
-          await _checkLocationLogic(position);
-        } catch (e) {
-          debugPrint(
-            '미루기 종료 후 위치 확인 오류: $e',
-          );
-
-          _isTimerRunning = false;
-        }
-      },
-    );
+  void _refreshSnoozeClock() {
+    final deadline = _snoozeDeadline;
+    if (!mounted || _isSessionFinished || !_isSnoozing || deadline == null) return;
+    final remainingMs = deadline.difference(DateTime.now()).inMilliseconds;
+    final remaining = remainingMs <= 0 ? 0 : (remainingMs + 999) ~/ 1000;
+    if (_snoozeRemainingSeconds != remaining) {
+      setState(() => _snoozeRemainingSeconds = remaining);
+    }
+    if (remaining == 0 && !_isPausedByAction) {
+      // 위치 확인 전에는 공부 시간을 재개하지 않는다.
+      // 다음 유효 GPS 좌표에서 복귀 또는 이탈 경고를 결정한다.
+      unawaited(_pollLocation(force: true));
+    }
   }
 
   void _handleReturnToArea() {
+    if (!mounted || _isSessionFinished) return;
     _stopAlarm();
-
     _outOfRangeStartedAt = null;
     _outStartTime = null;
     _outOfRangeSeconds = 0;
-
-    _alarmLoopTimer?.cancel();
-    _alarmLoopTimer = null;
-
-    _alarmRepeatTimer?.cancel();
-    _alarmRepeatTimer = null;
-
-    if (_isDepartureDialogShowing ||
-        _isLocationDialogShowing) {
-      if (mounted &&
-          Navigator.of(
-            context,
-            rootNavigator: true,
-          ).canPop()) {
-        Navigator.of(
-          context,
-          rootNavigator: true,
-        ).pop();
-      }
-    }
-
+    final route = _locationWarningRoute;
+    _locationWarningRoute = null;
+    if (route != null && route.isActive) route.navigator?.removeRoute(route);
     _isDepartureDialogShowing = false;
     _isLocationDialogShowing = false;
-
+    _isNavigatingToArrival = false;
     _snoozeTimer?.cancel();
     _snoozeTimer = null;
-
-    _snoozeRemainingSeconds = 0;
-    _isSnoozing = false;
-    _isPausedByAction = false;
-
-    if (mounted) {
-      setState(() {
-        _isAlarmRunning = false;
-        _isAlarmPlaying = false;
-        _isWaitingForArrival = false;
-        _isSnoozing = false;
-        _isTimerRunning = false;
-      });
-    }
-
-    if (_isCalibrated &&
-        !_isSessionFinished) {
-      _startStudyTimer();
-    }
+    _snoozeDeadline = null;
+    setState(() {
+      _isWaitingForArrival = false;
+      _isSnoozing = false;
+      _snoozeRemainingSeconds = 0;
+      _isPausedByAction = false;
+    });
+    _startStudyTimer();
   }
-
 
   void _startAlarmAndDialog() {
     if (_isSessionFinished ||
         _isPausedByAction ||
-        _isDepartureDialogShowing) {
+        _isDepartureDialogShowing ||
+        _isNavigatingToArrival) {
       return;
     }
 
     if (_isWaitingForArrival ||
         (_isCalibrated &&
             _outOfRangeStartedAt != null)) {
-      _mainTimer?.cancel();
-      _mainTimer = null;
-      _isTimerRunning = false;
+      _pauseStudyTimer();
     }
 
     _startAlarm();
+    unawaited(_notifyDeparture());
 
-    if (mounted &&
+    if (mounted && _isAppInForeground &&
         !_isDepartureDialogShowing &&
         !_isSessionFinished) {
       _showPointActionDialog();
@@ -2548,12 +2202,13 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }// 기존 _stopAlarm 함수 전체 삭제 후 교체
 
   void _showAdInternal(Completer<bool> completer) {
+    bool earned = false;
     _rewardedAd!.fullScreenContentCallback = FullScreenContentCallback(
       onAdDismissedFullScreenContent: (ad) {
         ad.dispose();
         _rewardedAd = null;
         _loadRewardedAd();
-        if (!completer.isCompleted) completer.complete(false);
+        if (!completer.isCompleted) completer.complete(earned);
       },
       onAdFailedToShowFullScreenContent: (ad, err) {
         ad.dispose();
@@ -2565,14 +2220,16 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
     _rewardedAd!.show(
       onUserEarnedReward: (ad, reward) {
-        if (!completer.isCompleted) completer.complete(true);
+        earned = true;
       },
     );
   }
 
   void _stopAlarm() {
+    _departureNotificationSent = false;
     _isAlarmRunning = false;
     _isAlarmPlaying = false;
+    _notifications.cancel(9998).catchError((Object e) { debugPrint('$e'); });
 
     _alarmLoopTimer?.cancel();
     _alarmLoopTimer = null;
@@ -2588,52 +2245,21 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       );
     }
 
-    if (mounted) {
-      setState(() {});
-    }
-  }
 
+  }
   void _pauseStudyTimer() {
+    _syncElapsedFromClock(rebuild: false);
+
     _mainTimer?.cancel();
     _mainTimer = null;
 
     _isTimerRunning = false;
+    _studySegmentStartedAt = null;
+    _studySegmentBaseSeconds = _elapsedSeconds;
 
-    _saveTimerState();
+    _cancelTimerNotification();
+    unawaited(_saveTimerState());
   }
-
-  void _cancelSnooze() {
-    _snoozeTimer?.cancel();
-    _snoozeTimer = null;
-
-    if (mounted) {
-      setState(() {
-        _isSnoozing = false;
-        _snoozeRemainingSeconds = 0;
-      });
-    }
-
-    if (_isSessionFinished) return;
-
-    Geolocator.getCurrentPosition(
-      desiredAccuracy:
-      LocationAccuracy.bestForNavigation,
-    ).then((position) {
-      if (!mounted ||
-          _isSessionFinished) {
-        return;
-      }
-
-      _lastPosition = position;
-
-      _checkLocationLogic(position);
-    }).catchError((e) {
-      debugPrint(
-        '미루기 취소 후 위치 확인 오류: $e',
-      );
-    });
-  }
-
 
   Timer? _alarmLoopTimer;
 
@@ -2782,7 +2408,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         },
       );
       _rewardedAd!.show(onUserEarnedReward: (ad, reward) async {
-        await _updateUserPoints(200); // 광고 시청 보상 포인트 지급 (예시: 200p)
+        await _updateUserPoints(100);
         onAction();
       });
     } else {
@@ -2841,6 +2467,11 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   void _forceCleanupAll() {
+    _locationTrackingStopped = true;
+    _locationWatchdog?.cancel();
+    _locationWatchdog = null;
+    _bannerRetryTimer?.cancel();
+    _syncElapsedFromClock(rebuild: false);
     _mainTimer?.cancel();
     _mainTimer = null;
 
@@ -2859,6 +2490,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     _alarmLoopTimer?.cancel();
     _alarmLoopTimer = null;
 
+    _locationRetryTimer?.cancel();
     _positionStream?.cancel();
     _positionStream = null;
 
@@ -2868,6 +2500,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
     _isTimerRunning = false;
     _isSnoozing = false;
+    _snoozeDeadline = null;
     _isDepartureDialogShowing = false;
     _isLocationDialogShowing = false;
   }
@@ -2880,7 +2513,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     if (hours > 0) {
       return '${hours.toString().padLeft(2, '0')}:${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
     }
-    return '${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+    return '00:${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
   }
 
   int _calculatePoints(int minutes) {
@@ -2897,48 +2530,456 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   Future<void> _showSuccessDialog() async {
-    if (_isSessionFinished) return;
+    if (_isSessionFinished || !mounted) return;
+    _syncElapsedFromClock(rebuild: false);
+
+    try {
+      await _checkSessionIntegrity();
+      if (_isSessionFinished || !mounted) return;
+      await _saveSessionResult(false, '').timeout(const Duration(seconds: 8));
+    } catch (_) {
+      await _failSessionForTampering('학습 종료 중 서버 연결 실패');
+      return;
+    }
     _isSessionFinished = true;
+    _forceCleanupAll();
 
-    _mainTimer?.cancel();
-    _snoozeTimer?.cancel();
-    _stopAlarm();
     await _cancelTimerNotification();
-
-    // 1. DB에 성공 상태로 타이머 결과 기록
-    await _saveSessionResult(false, '');
-
-    // 2. 기본 보상 포인트 지급 (예: 완료 기본 포인트 100P)
-    await _updateUserPoints(100);
 
     if (!mounted) return;
 
-    showDialog(
+    final int points = (_elapsedSeconds ~/ 3600) * 100;
+
+    final bool isDark =
+        Theme.of(context).brightness == Brightness.dark;
+
+    const Color skyBlue = Color(0xFF38BDF8);
+    const Color lightBlue = Color(0xFF7DD3FC);
+    const Color gold = Color(0xFFEBA32C);
+
+    final Color dialogColor = isDark
+        ? const Color(0xFF1E293B)
+        : Colors.white;
+
+    final Color titleColor = isDark
+        ? Colors.white
+        : const Color(0xFF172B40);
+
+    final Color subColor = isDark
+        ? const Color(0xFF94A3B8)
+        : const Color(0xFF8492A6);
+
+    final Color cardColor = isDark
+        ? const Color(0xFF24364A)
+        : const Color(0xFFF0F9FF);
+
+    final Color borderColor = isDark
+        ? const Color(0xFF3A4C60)
+        : const Color(0xFFDCE7EF);
+
+    final String pointText =
+    NumberFormat('#,###').format(points);
+
+    final String doublePointText =
+    NumberFormat('#,###').format(points * 2);
+
+    final doubleReward = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
-        title: const Text('🎉 목표 달성!'),
-        content: const Text('설정한 공부 시간을 모두 완료했습니다.\n포인트가 적립되었습니다.'),
-        actions: [
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: pointColor,
-              foregroundColor: Colors.white,
+      barrierColor: Colors.black.withOpacity(0.45),
+      builder: (ctx) {
+        return PopScope(
+          canPop: false,
+          child: Dialog(
+            backgroundColor: dialogColor,
+            surfaceTintColor: Colors.transparent,
+            elevation: 0,
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 28,
+              vertical: 24,
             ),
-            onPressed: () {
-              Navigator.pop(ctx);
-              Navigator.pop(context, true);
-            },
-            child: const Text('확인'),
-          ),
-        ],
-      ),
-    );
-  }
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(28),
+            ),
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  24, 28, 24, 22,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
 
+                    // 학습 완료 아이콘
+                    Container(
+                      width: 90,
+                      height: 90,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: skyBlue.withOpacity(0.12),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 64,
+                          height: 64,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: const LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                lightBlue,
+                                skyBlue,
+                              ],
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: skyBlue.withOpacity(0.25),
+                                blurRadius: 18,
+                                offset: const Offset(0, 5),
+                              ),
+                            ],
+                          ),
+                          child: const Icon(
+                            Icons.check_rounded,
+                            size: 42,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 18),
+
+                    // 완료 제목
+                    Text(
+                      '학습 완료!',
+                      style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                        color: titleColor,
+                        letterSpacing: -0.8,
+                      ),
+                    ),
+
+                    const SizedBox(height: 7),
+
+                    Text(
+                      '오늘도 집중하느라 수고했어요.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: subColor,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    // 학습 결과 카드
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      decoration: BoxDecoration(
+                        color: cardColor,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            mainAxisAlignment:
+                            MainAxisAlignment.center,
+                            children: [
+                              const Icon(
+                                Icons.schedule_rounded,
+                                color: skyBlue,
+                                size: 17,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '총 학습 시간',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: subColor,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 10),
+
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              _formatTime(_elapsedSeconds),
+                              style: TextStyle(
+                                fontSize: 32,
+                                fontWeight: FontWeight.w800,
+                                color: titleColor,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                          ),
+
+                          const SizedBox(height: 15),
+
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: borderColor,
+                          ),
+
+                          const SizedBox(height: 15),
+
+                          // 획득 포인트
+                          Row(
+                            children: [
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: gold.withOpacity(0.12),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.stars_rounded,
+                                  color: gold,
+                                  size: 22,
+                                ),
+                              ),
+
+                              const SizedBox(width: 9),
+
+                              Text(
+                                '획득 포인트',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: subColor,
+                                ),
+                              ),
+
+                              const SizedBox(width: 8),
+
+                              Expanded(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    '+$pointText P',
+                                    style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w800,
+                                      color: gold,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 22),
+
+                    // 광고 시청 후 2배 적립
+                    if (points > 0) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: Material(
+                          color: Colors.transparent,
+                          borderRadius: BorderRadius.circular(16),
+                          clipBehavior: Clip.antiAlias,
+                          child: Ink(
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(
+                                colors: [
+                                  lightBlue,
+                                  skyBlue,
+                                ],
+                              ),
+                              borderRadius:
+                              BorderRadius.circular(16),
+                            ),
+                            child: InkWell(
+                              onTap: () {
+                                Navigator.pop(ctx, true);
+                              },
+                              child: Padding(
+                                padding:
+                                const EdgeInsets.symmetric(
+                                  vertical: 15,
+                                  horizontal: 10,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment:
+                                      MainAxisAlignment.center,
+                                      children: [
+                                        const Icon(
+                                          Icons.play_circle_outline_rounded,
+                                          color: Colors.white,
+                                          size: 22,
+                                        ),
+
+                                        const SizedBox(width: 7),
+
+                                        Flexible(
+                                          child: Text(
+                                            '광고 보고 $doublePointText P 받기',
+                                            textAlign:
+                                            TextAlign.center,
+                                            style: const TextStyle(
+                                              fontSize: 15,
+                                              fontWeight:
+                                              FontWeight.w800,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+
+                                    const SizedBox(height: 4),
+
+                                    Text(
+                                      '포인트 2배 적립',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w500,
+                                        color: Colors.white
+                                            .withOpacity(0.9),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 10),
+                    ],
+
+                    // 기본 포인트 받기
+                    SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: OutlinedButton(
+                        onPressed: () {
+                          Navigator.pop(ctx, false);
+                        },
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: points == 0
+                              ? skyBlue
+                              : Colors.transparent,
+                          foregroundColor: points == 0
+                              ? Colors.white
+                              : subColor,
+                          side: BorderSide(
+                            color: points == 0
+                                ? skyBlue
+                                : borderColor,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius:
+                            BorderRadius.circular(15),
+                          ),
+                        ),
+                        child: Text(
+                          points == 0
+                              ? '확인'
+                              : '$pointText P 받기',
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    // 기존 광고 보상 처리
+    bool earned = false;
+
+    if (doubleReward == true) {
+      try {
+        earned = await _watchRewardedAd();
+      } catch (_) {}
+    }
+
+    final reward = points * (earned ? 2 : 1);
+
+    // 기존 학습 기록 및 포인트 저장
+    try {
+
+      if (user != null && _sessionId != null) {
+        final root = FirebaseFirestore.instance
+            .collection('users')
+            .doc(user!.uid);
+
+        final session = root
+            .collection('study_sessions')
+            .doc(_sessionId);
+
+        final profile = root
+            .collection('user_profile')
+            .doc('current');
+
+        await FirebaseFirestore.instance
+            .runTransaction((tx) async {
+          final s = await tx.get(session);
+          final p = await tx.get(profile);
+
+          if (s.data()?['reward_claimed'] == true) return;
+
+          final current = int.tryParse(
+            p.data()?['point']?.toString() ?? '',
+          ) ??
+              0;
+
+          tx.set(
+            profile,
+            {'point': current + reward},
+            SetOptions(merge: true),
+          );
+
+          tx.set(
+            session,
+            {
+              'reward_claimed': true,
+              'reward_points': reward,
+              'study_seconds': _elapsedSeconds,
+            },
+            SetOptions(merge: true),
+          );
+        });
+      }
+    } catch (e) {
+      _showSnack('학습 기록 또는 포인트 저장 실패: $e');
+
+      if (mounted) {
+        setState(() => _isSessionFinished = false);
+      }
+
+      return;
+    }
+
+    if (mounted) {
+      Navigator.of(context).pop(true);
+    }
+  }
 
   final uid = FirebaseAuth.instance.currentUser?.uid;
 
@@ -3068,18 +3109,50 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
 
   void _loadBannerAd() {
-    _bannerAd = BannerAd(
-      adUnitId: 'ca-app-pub-1806802501961110/2044317820',
+    if (!mounted || _isSessionFinished || _bannerAd != null) return;
+    _bannerRetryTimer?.cancel();
+    final banner = BannerAd(
+      adUnitId: kDebugMode && Platform.isAndroid
+          ? 'ca-app-pub-3940256099942544/6300978111'
+          : bannerAdUnitId,
       size: AdSize.banner,
       request: const AdRequest(),
       listener: BannerAdListener(
-        onAdLoaded: (_) => setState(() => _isBannerAdReady = true),
+        onAdLoaded: (ad) {
+          if (!mounted || _isSessionFinished || !identical(_bannerAd, ad)) {
+            if (identical(_bannerAd, ad)) _bannerAd = null;
+            ad.dispose();
+            return;
+          }
+          setState(() => _isBannerAdReady = true);
+        },
         onAdFailedToLoad: (ad, err) {
+          debugPrint('배너 광고 로딩 실패: ${err.code} / ${err.message}');
+          if (!identical(_bannerAd, ad)) return;
           ad.dispose();
-          _isBannerAdReady = false;
+          _bannerAd = null;
+          if (!mounted || _isSessionFinished) return;
+          setState(() => _isBannerAdReady = false);
+          _bannerRetryTimer?.cancel();
+          _bannerRetryTimer = Timer(const Duration(seconds: 30), () {
+            if (mounted && !_isSessionFinished && _isAppInForeground) _loadBannerAd();
+          });
         },
       ),
-    )..load();
+    );
+    _bannerAd = banner;
+    banner.load().catchError((Object e) {
+      debugPrint('배너 광고 요청 오류: $e');
+      if (!identical(_bannerAd, banner)) return;
+      _bannerAd = null;
+      banner.dispose();
+      if (!mounted || _isSessionFinished) return;
+      setState(() => _isBannerAdReady = false);
+      _bannerRetryTimer?.cancel();
+      _bannerRetryTimer = Timer(const Duration(seconds: 30), () {
+        if (mounted && !_isSessionFinished && _isAppInForeground) _loadBannerAd();
+      });
+    });
   }
 
   Future<void> _loadRewardedAd() async {
@@ -3093,386 +3166,619 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     );
   }
 
+
   @override
-Widget build(BuildContext context) {
-final bool isDarkMode =
-Theme.of(context).brightness == Brightness.dark;
-
-final Color backgroundColor =
-isDarkMode
-? const Color(0xFF121212)
-: bgColor;
-
-final Color cardColor =
-isDarkMode
-? const Color(0xFF1E1E1E)
-: Colors.white;
-
-final Color primaryTextColor =
-isDarkMode
-? Colors.white
-: Colors.black87;
-
-final Color secondaryTextColor =
-isDarkMode
-? Colors.white70
-: Colors.grey.shade500;
-
-final Color borderColor =
-isDarkMode
-? Colors.white12
-: Colors.grey.shade100;
-
-final Color progressBackgroundColor =
-isDarkMode
-? Colors.white12
-: Colors.grey.shade100;
-
-final Color shadowColor =
-isDarkMode
-? Colors.black.withOpacity(0.25)
-: Colors.black.withOpacity(0.03);
-
-final Color cancelButtonBackgroundColor =
-isDarkMode
-? const Color(0xFF2A2020)
-: Colors.white;
-
-return PopScope(
-canPop: false,
-onPopInvokedWithResult: (
-bool didPop,
-dynamic result,
-) {
-debugPrint(
-'집중 세션 중 뒤로가기 차단',
-);
-},
-child: Scaffold(
-backgroundColor: backgroundColor,
-resizeToAvoidBottomInset: false,
-appBar: AppBar(
-automaticallyImplyLeading: false,
-
-// ★ AppBar 타이틀: '집중 세션' 고정 문구 대신 일정 제목 변수 적용
-title: Text(
-_activeTitle,
-style: TextStyle(
-fontSize: 18,
-fontWeight: FontWeight.bold,
-color: primaryTextColor,
-),
-),
-
-backgroundColor: cardColor,
-foregroundColor: primaryTextColor,
-elevation: 0,
-centerTitle: true,
-
-bottom: PreferredSize(
-preferredSize: const Size.fromHeight(1),
-
-child: Container(
-color: borderColor,
-height: 1,
-),
-),
-),
-
-body: _isInitializing
-? Center(
-child: CircularProgressIndicator(
-valueColor:
-AlwaysStoppedAnimation<Color>(
-pointColor,
-),
-),
-)
-: SafeArea(
-child: Padding(
-padding: const EdgeInsets.symmetric(
-horizontal: 24.0,
-vertical: 24.0,
-),
-
-child: Column(
-children: [
-Container(
-width: double.infinity,
-
-padding: const EdgeInsets.all(16),
-
-decoration: BoxDecoration(
-color: cardColor,
-borderRadius:
-BorderRadius.circular(20),
-
-border: Border.all(
-color: borderColor,
-),
-
-boxShadow: [
-BoxShadow(
-color: shadowColor,
-blurRadius: 12,
-offset: const Offset(0, 4),
-),
-],
-),
-
-child: Row(
-children: [
-Container(
-padding:
-const EdgeInsets.all(10),
-
-decoration: BoxDecoration(
-color: _isSnoozing
-? Colors.orange
-.withOpacity(0.12)
-: (_isWaitingForArrival
-? Colors.redAccent
-.withOpacity(0.12)
-: pointColor
-.withOpacity(0.12)),
-
-shape: BoxShape.circle,
-),
-
-child: Icon(
-_isSnoozing
-? Icons.timer_off_rounded
-: (_isWaitingForArrival
-? Icons.location_pin
-: Icons
-.local_fire_department_rounded),
-
-color: _isSnoozing
-? Colors.orange
-: (_isWaitingForArrival
-? Colors.redAccent
-: pointColor),
-
-size: 22,
-),
-),
-
-const SizedBox(width: 16),
-
-Expanded(
-child: Column(
-crossAxisAlignment:
-CrossAxisAlignment.start,
-
-children: [
-Text(
-_isSnoozing
-? "10분 미루기 작동 중"
-: (_isWaitingForArrival
-? "공부 장소 이동 대기 중"
-: (widget.placeName ??
-"집중된 장소")),
-
-style: TextStyle(
-fontSize: 15,
-fontWeight:
-FontWeight.bold,
-color: primaryTextColor,
-),
-),
-
-const SizedBox(height: 4),
-
-Text(
-"현재 장소와의 거리: "
-"${_movementDistance.toStringAsFixed(1)}m",
-
-style: TextStyle(
-fontSize: 13,
-color: secondaryTextColor,
-fontWeight:
-FontWeight.w500,
-),
-),
-],
-),
-),
-],
-),
-),
-
-const Spacer(),
-
-Center(
-child: Stack(
-alignment: Alignment.center,
-
-children: [
-SizedBox(
-width: 280,
-height: 280,
-
-child: CircularProgressIndicator(
-value: _isSnoozing
-? (_snoozeRemainingSeconds /
-600)
-: _progress,
-
-strokeWidth: 14,
-
-backgroundColor:
-progressBackgroundColor,
-
-valueColor:
-AlwaysStoppedAnimation<Color>(
-_isSnoozing
-? Colors.orange
-: pointColor,
-),
-
-strokeCap: StrokeCap.round,
-),
-),
-
-Column(
-mainAxisSize: MainAxisSize.min,
-
-children: [
-if (_isSnoozing) ...[
-Text(
-"미루기 남은 시간",
-
-style: TextStyle(
-fontSize: 14,
-fontWeight:
-FontWeight.w600,
-color:
-isDarkMode
-? Colors.orange.shade300
-: Colors.orange.shade700,
-),
-),
-
-const SizedBox(height: 6),
-],
-
-Text(
-_isSnoozing
-? _formatTime(
-_snoozeRemainingSeconds,
-)
-: _timeLeft,
-
-style: TextStyle(
-fontSize: 46,
-fontWeight:
-FontWeight.w800,
-color: primaryTextColor,
-letterSpacing: -1.5,
-),
-),
-],
-),
-],
-),
-),
-
-const Spacer(),
-
-Column(
-crossAxisAlignment:
-CrossAxisAlignment.stretch,
-
-children: [
-if (_isSnoozing) ...[
-ElevatedButton(
-style: ElevatedButton.styleFrom(
-backgroundColor:
-Colors.orange,
-
-foregroundColor:
-Colors.white,
-
-elevation: 0,
-
-padding:
-const EdgeInsets.symmetric(
-vertical: 16,
-),
-
-shape:
-RoundedRectangleBorder(
-borderRadius:
-BorderRadius.circular(16),
-),
-),
-
-onPressed: _cancelSnooze,
-
-child: const Text(
-"복귀함",
-
-style: TextStyle(
-fontSize: 16,
-fontWeight:
-FontWeight.bold,
-),
-),
-),
-
-const SizedBox(height: 12),
-],
-
-ElevatedButton(
-style: ElevatedButton.styleFrom(
-backgroundColor:
-cancelButtonBackgroundColor,
-
-foregroundColor:
-Colors.redAccent,
-
-elevation: 0,
-
-side: BorderSide(
-color: Colors.redAccent
-.withOpacity(
-isDarkMode ? 0.55 : 0.3,
-),
-
-width: 1.5,
-),
-
-padding:
-const EdgeInsets.symmetric(
-vertical: 16,
-),
-
-shape:
-RoundedRectangleBorder(
-borderRadius:
-BorderRadius.circular(16),
-),
-),
-
-onPressed:
-_onCancelBeforeStart,
-
-child: const Text(
-"포기 하기",
-
-style: TextStyle(
-fontSize: 16,
-fontWeight:
-FontWeight.bold,
-),
-),
-),
-],
-),
-],
-),
-),
-),
-),
-);
-}}
+  Widget build(BuildContext context) {
+    final bool isDark =
+        Theme.of(context).brightness == Brightness.dark;
+
+    const Color skyBlue = Color(0xFF38BDF8);
+
+    final Color backgroundColor = isDark
+        ? const Color(0xFF101827)
+        : const Color(0xFFF4F9FC);
+
+    final Color cardColor = isDark
+        ? const Color(0xFF1E293B)
+        : Colors.white;
+
+    final Color textColor = isDark
+        ? Colors.white
+        : const Color(0xFF1C2737);
+
+    final Color subColor = isDark
+        ? const Color(0xFF94A3B8)
+        : const Color(0xFF929CA6);
+
+    final Color statusColor = _isSnoozing
+        ? Colors.orange
+        : (_isWaitingForArrival || _isAlarmRunning)
+        ? Colors.redAccent
+        : skyBlue;
+
+    final String statusText = _isSnoozing
+        ? '미루기 진행 중'
+        : _isWaitingForArrival
+        ? '장소 이동 대기 중'
+        : _isAlarmRunning
+        ? '위치 이탈 경고'
+        : _isTimerRunning
+        ? '학습 중'
+        : '학습 대기 중';
+
+
+    // 1시간마다 원형 진행률 초기화
+    final double progressValue = (
+        _isSnoozing
+            ? _snoozeRemainingSeconds / 600
+            : (_elapsedSeconds % 3600) / 3600
+    ).clamp(0.0, 1.0).toDouble();
+
+    return PopScope(
+      canPop: false,
+
+      onPopInvokedWithResult: (
+          bool didPop,
+          dynamic result,
+          ) {
+        debugPrint('집중 세션 중 뒤로가기 차단');
+      },
+
+      child: Scaffold(
+        backgroundColor: backgroundColor,
+        resizeToAvoidBottomInset: false,
+        bottomNavigationBar: _isBannerAdReady && _bannerAd != null && !_isSessionFinished
+            ? SafeArea(
+          top: false,
+          child: SizedBox(
+            height: _bannerAd!.size.height.toDouble(),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(
+                  width: _bannerAd!.size.width.toDouble(),
+                  height: _bannerAd!.size.height.toDouble(),
+                  child: AdWidget(ad: _bannerAd!),
+                ),
+              ),
+            ),
+          ),
+        )
+            : null,
+
+        // =====================================
+        // 상단 STAY 로고
+        // =====================================
+        appBar: AppBar(
+          automaticallyImplyLeading: false,
+          backgroundColor: backgroundColor,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          toolbarHeight: 48,
+          centerTitle: true,
+
+          title: const Row(
+            mainAxisSize: MainAxisSize.min,
+
+            children: [
+              Text(
+                'STAY',
+
+                style: TextStyle(
+                  color: skyBlue,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.4,
+                ),
+              ),
+            ],
+          ),
+        ),
+
+        body: _isInitializing
+            ? const Center(
+          child: CircularProgressIndicator(
+            color: skyBlue,
+            strokeWidth: 3,
+          ),
+        )
+            : SafeArea(
+          top: false,
+
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double contentWidth =
+              (constraints.maxWidth - 44)
+                  .clamp(0.0, 420.0)
+                  .toDouble();
+
+              final double timerSize =
+              (contentWidth * 0.83)
+                  .clamp(0.0, 310.0)
+                  .toDouble();
+
+              final double ringWidth =
+                  timerSize * 0.045;
+
+              return SingleChildScrollView(
+                physics: const ClampingScrollPhysics(),
+
+                padding: const EdgeInsets.fromLTRB(
+                  22, 12, 22, 18,
+                ),
+
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: contentWidth,
+
+                      minHeight:
+                      (constraints.maxHeight - 30)
+                          .clamp(0.0, double.infinity)
+                          .toDouble(),
+                    ),
+
+                    child: Column(
+                      mainAxisAlignment:
+                      MainAxisAlignment.spaceBetween,
+
+                      children: [
+
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // =====================================
+                            // 학습 장소 카드
+                            // =====================================
+                            Container(
+                              width: double.infinity,
+
+                              padding:
+                              const EdgeInsets.symmetric(
+                                horizontal: 13,
+                                vertical: 12,
+                              ),
+
+                              decoration: BoxDecoration(
+                                color: cardColor,
+                                borderRadius:
+                                BorderRadius.circular(18),
+
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black
+                                        .withOpacity(0.012),
+                                    blurRadius: 12,
+                                    offset: const Offset(0, 3),
+                                  ),
+                                ],
+                              ),
+
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 40,
+                                    height: 40,
+
+                                    decoration: BoxDecoration(
+                                      color: statusColor
+                                          .withOpacity(0.08),
+
+                                      borderRadius:
+                                      BorderRadius.circular(14),
+                                    ),
+
+                                    child: Icon(
+                                      _isSnoozing
+                                          ? Icons.timer_outlined
+                                          : Icons.location_on_outlined,
+
+                                      color: statusColor,
+                                      size: 22,
+                                    ),
+                                  ),
+
+                                  const SizedBox(width: 12),
+
+                                  Expanded(
+                                    child: Column(
+                                      mainAxisSize:
+                                      MainAxisSize.min,
+
+                                      crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+
+                                      children: [
+                                        Text(
+                                          _isSnoozing
+                                              ? '10분 미루기 진행 중'
+                                              : _isWaitingForArrival
+                                              ? '장소 이동 대기 중'
+                                              : '학습 장소',
+
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight:
+                                            FontWeight.w600,
+                                            color: textColor,
+                                          ),
+                                        ),
+
+                                        const SizedBox(height: 5),
+
+                                        Text(
+                                          _locationUnavailable
+                                              ? '기준 위치와의 거리 · GPS 재연결 중'
+                                              : _lastLocationUpdate == null
+                                              ? '기준 위치와의 거리 · GPS 확인 중'
+                                              : '기준 위치와의 거리 ${_movementDistance.toStringAsFixed(1)}m',
+
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: subColor,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+
+                                ],
+                              ),
+                            ),
+
+                            if (_isNavigatingToArrival &&
+                                _isWaitingForArrival &&
+                                !_isSnoozing) ...[
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 13,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: skyBlue.withOpacity(
+                                    isDark ? 0.13 : 0.10,
+                                  ),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: skyBlue.withOpacity(0.28),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.directions_walk_rounded,
+                                      color: skyBlue,
+                                      size: 23,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            '지정 장소로 이동 중',
+                                            style: TextStyle(
+                                              color: textColor,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            '100m 이내 도착 시 자동으로 스톱워치가 시작돼요.',
+                                            style: TextStyle(
+                                              color: subColor,
+                                              fontSize: 11,
+                                              height: 1.35,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    TextButton(
+                                      onPressed: () {
+                                        if (_isDepartureDialogShowing ||
+                                            _isSessionFinished) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          _isNavigatingToArrival = false;
+                                        });
+                                        _showPointActionDialog();
+                                      },
+                                      child: const Text(
+                                        '옵션',
+                                        style: TextStyle(
+                                          color: skyBlue,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                            ],
+
+                          ],
+                        ),
+
+                        Center(
+                          child:
+                          SizedBox(
+                            width: timerSize,
+                            height: timerSize,
+
+                            child: Stack(
+                              alignment: Alignment.center,
+
+                              children: [
+
+                                // 흰색 원형 내부
+                                Container(
+                                  width:
+                                  timerSize - ringWidth * 2,
+
+                                  height:
+                                  timerSize - ringWidth * 2,
+
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: cardColor,
+                                  ),
+                                ),
+
+                                // 실제 원형 진행 바
+                                // 12시 방향부터 시계 방향
+                                Positioned.fill(
+                                  child:
+                                  TweenAnimationBuilder<double>(
+                                    key: ValueKey(
+                                      '${_isSnoozing}_${_elapsedSeconds ~/ 3600}',
+                                    ),
+
+                                    tween: Tween<double>(
+                                      end: progressValue,
+                                    ),
+
+                                    duration: const Duration(
+                                      milliseconds: 200,
+                                    ),
+
+                                    builder: (
+                                        context,
+                                        value,
+                                        child,
+                                        ) {
+                                      return CircularProgressIndicator(
+                                        value: value,
+
+                                        strokeWidth: ringWidth,
+
+                                        strokeCap:
+                                        StrokeCap.round,
+
+                                        // 별도로 만든 원형 배경 사용
+                                        backgroundColor:
+                                        Colors.transparent,
+
+                                        // Material 테마에 의한
+                                        // 원형 바 간격 및 위치 차이 방지
+                                        strokeAlign: -1,
+
+                                        valueColor:
+                                        AlwaysStoppedAnimation<
+                                            Color>(
+                                          statusColor,
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+
+                                // =====================================
+                                // 원 내부 학습 정보
+                                // =====================================
+                                SizedBox(
+                                  width: timerSize * 0.78,
+                                  height: timerSize * 0.72,
+
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+
+                                    child: Column(
+                                      mainAxisSize:
+                                      MainAxisSize.min,
+
+                                      children: [
+
+                                        // 학습 상태
+                                        Row(
+                                          mainAxisSize:
+                                          MainAxisSize.min,
+
+                                          children: [
+                                            Container(
+                                              width: 8,
+                                              height: 8,
+
+                                              decoration:
+                                              BoxDecoration(
+                                                color: statusColor,
+                                                shape:
+                                                BoxShape.circle,
+                                              ),
+                                            ),
+
+                                            const SizedBox(
+                                              width: 9,
+                                            ),
+
+                                            Text(
+                                              statusText,
+
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight:
+                                                FontWeight.w500,
+                                                color: statusColor,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+
+                                        const SizedBox(height: 16),
+
+                                        // 누적 학습 시간
+                                        Text(
+                                          _isSnoozing
+                                              ? _formatTime(
+                                            _snoozeRemainingSeconds,
+                                          )
+                                              : _formatTime(
+                                            _elapsedSeconds,
+                                          ),
+
+                                          style: TextStyle(
+                                            fontSize: 46,
+                                            fontWeight:
+                                            FontWeight.w800,
+
+                                            color: textColor,
+                                            letterSpacing: -1.8,
+                                            height: 1.1,
+                                          ),
+                                        ),
+
+                                        if (_isSnoozing) ...[
+                                          const SizedBox(height: 8),
+                                          Text(
+                                            _snoozeRemainingSeconds == 0
+                                                ? 'GPS 위치 확인 중'
+                                                : '미루기 남은 시간',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              color: subColor,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+
+                        ),
+
+                        // =====================================
+                        // 하단 버튼
+                        // =====================================
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+
+                          crossAxisAlignment:
+                          CrossAxisAlignment.stretch,
+
+                          children: [
+
+                            // 강제 모드는 일반 스톱워치 화면에서만 표시한다.
+                            if (!_isSnoozing) ...[
+                              OutlinedButton.icon(
+                                onPressed: _isTimerRunning && !_isSessionFinished && !_isSnoozing && !_isAlarmRunning && !_isPausedByAction ? _enterCameraMode : null,
+                                icon: const Icon(Icons.videocam_outlined),
+                                label: const Text('강제 모드'),
+                                style: OutlinedButton.styleFrom(foregroundColor: skyBlue,
+                                    minimumSize: const Size.fromHeight(50),
+                                    side: BorderSide(color: skyBlue),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))),
+                              ),
+                              const SizedBox(height: 10),
+                            ],
+                            // 학습 종료 버튼
+                            ConstrainedBox(
+                              constraints:
+                              const BoxConstraints(
+                                minHeight: 56,
+                              ),
+
+                              child: ElevatedButton.icon(
+                                onPressed: (_isSessionFinished || _isPausedByAction)
+                                    ? null
+                                    : (_isCalibrated
+                                    ? _requestStudyEnd
+                                    : _onCancelBeforeStart),
+
+                                icon: Icon(
+                                  _isCalibrated
+                                      ? Icons.check_circle_outline
+                                      : Icons.close_rounded,
+
+                                  size: 19,
+                                ),
+
+                                label: Text(
+                                  _isCalibrated
+                                      ? '학습 종료'
+                                      : '포기하기',
+
+                                  style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight:
+                                    FontWeight.w700,
+
+                                    letterSpacing: 0.2,
+                                  ),
+                                ),
+
+                                style:
+                                ElevatedButton.styleFrom(
+                                  backgroundColor: _isCalibrated
+                                      ? skyBlue
+                                      : Colors.redAccent,
+
+                                  foregroundColor:
+                                  Colors.white,
+
+                                  elevation: 0,
+
+                                  shadowColor:
+                                  Colors.transparent,
+
+                                  disabledBackgroundColor:
+                                  Colors.grey
+                                      .withOpacity(0.2),
+
+                                  padding:
+                                  const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 15,
+                                  ),
+
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius:
+                                    BorderRadius.circular(16),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+}

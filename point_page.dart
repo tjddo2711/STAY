@@ -5,9 +5,9 @@ import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:intl/intl.dart';
 
 const Color pointColor = Color(0xFF6FD0F1);
-const Color primaryDarkColor = Color(0xFF38BDF8);
+const Color primaryDarkColor = Color(0xFF35B7E6);
 const Color bgColor = Color(0xFFF5F8FB);
-const Color darkText = Color(0xFF17212B);
+const Color darkText = Color(0xFF435563);
 const Color subText = Color(0xFF7D8A96);
 
 class PointPage extends StatefulWidget {
@@ -29,34 +29,6 @@ class _PointPageState extends State<PointPage> {
 
   final int rewardPoint = 100;
   final int dailyLimit = 10;
-
-  // ============================================================
-  // FREE CHARGE ITEMS
-  // ============================================================
-
-  final List<Map<String, dynamic>> _offerItems = [
-    {
-      'title': '미션형',
-      'icon': Icons.task_alt_rounded,
-      'color': Color(0xFFFFB020),
-      'badge': '인기',
-      'description': '간단한 미션을 완료하고 포인트를 받아보세요.',
-    },
-    {
-      'title': '앱 설치형',
-      'icon': Icons.download_rounded,
-      'color': Color(0xFF20B486),
-      'badge': '추천',
-      'description': '새로운 앱을 설치하고 실행하면 포인트를 적립할 수 있어요.',
-    },
-    {
-      'title': '쇼핑',
-      'icon': Icons.shopping_bag_rounded,
-      'color': Color(0xFF8B5CF6),
-      'badge': '추천',
-      'description': '제휴 쇼핑을 이용하고 포인트를 적립해보세요.',
-    },
-  ];
 
   // ============================================================
   // INIT / DISPOSE
@@ -528,475 +500,69 @@ class _PointPageState extends State<PointPage> {
 
   Widget _buildPointCard() {
     final uid = FirebaseAuth.instance.currentUser?.uid;
-
-    if (uid == null) {
-      return const SizedBox();
-    }
-
+    if (uid == null) return const Center(child: Text('로그인이 필요합니다.'));
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('users')
-          .doc(uid)
-          .collection('user_profile')
-          .doc('current')
-          .snapshots(),
+      stream: FirebaseFirestore.instance.collection('users').doc(uid)
+          .collection('user_profile').doc('current').snapshots(),
       builder: (context, snapshot) {
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-
-        final cardTextColor = isDark ? Colors.white : darkText;
-
-        int point = 0;
-
-        if (snapshot.hasData && snapshot.data!.exists) {
-          final data = snapshot.data!.data();
-          final rawPoint = data?['point'];
-
-          if (rawPoint is num) {
-            point = rawPoint.toInt();
-          } else if (rawPoint is String) {
-            point = int.tryParse(rawPoint.trim()) ?? 0;
-          }
-        }
-
-        return Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(24, 23, 20, 22),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [
-                Color(0xFF38BDF8),
-                Color(0xFF65D5F2),
-              ],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(30),
-            boxShadow: [
-              BoxShadow(
-                color: primaryDarkColor.withOpacity(.25),
-                blurRadius: 25,
-                offset: const Offset(0, 12),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 39,
-                    height: 39,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(.18),
-                      borderRadius: BorderRadius.circular(13),
-                    ),
-                    child: const Icon(
-                      Icons.account_balance_wallet_rounded,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                  ),
-                  const SizedBox(width: 11),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'MY POINT',
-                          style: TextStyle(
-                            color: Colors.white70,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 1.3,
-                          ),
-                        ),
-                        SizedBox(height: 2),
-                        Text(
-                          '현재 보유 포인트',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 7,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(.16),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Text(
-                      'POINT',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 9,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: .8,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 25),
-              Text(
-                NumberFormat('#,###').format(point),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 39,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -1.5,
-                ),
-              ),
-              const SizedBox(height: 1),
-              const Text(
-                'P',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 20),
-              Container(
-                width: double.infinity,
-                height: 1,
-                color: Colors.white.withOpacity(.16),
-              ),
-              const SizedBox(height: 14),
-            ],
-          ),
+        final raw = snapshot.data?.data()?['point'];
+        final point = raw is num ? raw.toInt() : int.tryParse('$raw') ?? 0;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 32),
+          child: Column(children: [
+            Text('보유 포인트', style: TextStyle(color: dark ? Colors.white70 : subText, fontSize: 14)),
+            const SizedBox(height: 12),
+            Text.rich(TextSpan(children: [
+              TextSpan(text: snapshot.hasError ? '조회 실패' : !snapshot.hasData ? '조회 중…' : NumberFormat('#,##0').format(point)),
+              if (snapshot.hasData && !snapshot.hasError) const TextSpan(text: ' P', style: TextStyle(color: primaryDarkColor)),
+            ]), style: TextStyle(fontSize: 36, fontWeight: FontWeight.w600, color: dark ? Colors.white : darkText)),
+          ]),
         );
       },
     );
   }
-  // ============================================================
-  // REWARD SECTION
-  // ============================================================
 
   Widget _buildRewardSection() {
-    return FutureBuilder<int>(
-      future: _getTodayAdCount(),
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final text = dark ? Colors.white : darkText;
+    final muted = dark ? Colors.white70 : subText;
+    final border = dark ? const Color(0xFF334155) : const Color(0xFFE3EBF0);
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return const SizedBox.shrink();
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      stream: FirebaseFirestore.instance.collection('users').doc(uid).snapshots(),
       builder: (context, snapshot) {
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-
-        final cardColor = isDark
-            ? const Color(0xFF1E293B)
-            : Colors.white;
-
-        final textColor = isDark ? Colors.white : darkText;
-
-        final subTextColor = isDark
-            ? const Color(0xFFB0BEC5)
-            : subText;
-
-        final borderColor = isDark
-            ? const Color(0xFF334155)
-            : const Color(0xFFE8EEF3);
-
-        final infoBackground = isDark
-            ? const Color(0xFF263548)
-            : const Color(0xFFF6FAFC);
-
-        final int count = snapshot.data ?? 0;
-
-        final int remaining =
-        (dailyLimit - count).clamp(0, dailyLimit);
-
-        final double progress =
-        (count / dailyLimit).clamp(0.0, 1.0);
-
-        final bool exhausted = remaining <= 0;
-
-        return Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(22),
-          decoration: BoxDecoration(
-            color: cardColor,
-            borderRadius: BorderRadius.circular(27),
-            border: Border.all(color: borderColor),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(isDark ? .15 : .035),
-                blurRadius: 22,
-                offset: const Offset(0, 9),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 43,
-                    height: 43,
-                    decoration: BoxDecoration(
-                      color: primaryDarkColor.withOpacity(.10),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Icon(
-                      Icons.play_circle_fill_rounded,
-                      color: primaryDarkColor,
-                      size: 23,
-                    ),
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '무료 포인트 충전',
-                          style: TextStyle(
-                            color: textColor,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '광고를 보고 100P를 받아보세요.',
-                          style: TextStyle(
-                            color: subTextColor,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 23),
-              Container(
-                padding: const EdgeInsets.all(15),
-                decoration: BoxDecoration(
-                  color: infoBackground,
-                  borderRadius: BorderRadius.circular(17),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: _rewardInfo(
-                        '1회 보상',
-                        '+100P',
-                        Icons.stars_rounded,
-                      ),
-                    ),
-                    Container(
-                      width: 1,
-                      height: 32,
-                      color: borderColor,
-                    ),
-                    Expanded(
-                      child: _rewardInfo(
-                        '오늘 남은 횟수',
-                        '$remaining회',
-                        Icons.refresh_rounded,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 19),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    '오늘 충전량',
-                    style: TextStyle(
-                      color: textColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  Text(
-                    '$count / $dailyLimit',
-                    style: const TextStyle(
-                      color: primaryDarkColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 9),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: LinearProgressIndicator(
-                  value: progress,
-                  minHeight: 8,
-                  backgroundColor: isDark
-                      ? const Color(0xFF475569)
-                      : const Color(0xFFEAF0F4),
-                  valueColor: const AlwaysStoppedAnimation<Color>(
-                    pointColor,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              SizedBox(
-                width: double.infinity,
-                height: 55,
-                child: ElevatedButton(
-                  onPressed: exhausted ||
-                      _isLoadingAd ||
-                      _isRewardProcessing
-                      ? null
-                      : _showRewardAd,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: primaryDarkColor,
-                    disabledBackgroundColor: isDark
-                        ? const Color(0xFF475569)
-                        : const Color(0xFFE9EEF2),
-                    elevation: 0,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(17),
-                    ),
-                  ),
-                  child: _isRewardProcessing || _isLoadingAd
-                      ? Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: exhausted
-                              ? subTextColor
-                              : Colors.white,
-                        ),
-                      ),
-                      const SizedBox(width: 9),
-                      Text(
-                        _isRewardProcessing
-                            ? '포인트 지급 중...'
-                            : '광고 준비 중...',
-                        style: TextStyle(
-                          color: exhausted
-                              ? subTextColor
-                              : Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ],
-                  )
-                      : Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.play_arrow_rounded,
-                        color: exhausted
-                            ? subTextColor
-                            : Colors.white,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 7),
-                      Text(
-                        exhausted
-                            ? '오늘 충전 횟수를 모두 사용했어요'
-                            : '광고 보고 +100P 받기',
-                        style: TextStyle(
-                          color: exhausted
-                              ? subTextColor
-                              : Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 13),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.schedule_rounded,
-                    color: subTextColor,
-                    size: 13,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    '날짜가 바뀌면 충전 횟수가 초기화됩니다.',
-                    style: TextStyle(
-                      color: subTextColor,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
+        final raw = snapshot.data?.data()?['user_profile'];
+        final profile = raw is Map ? raw : <String, dynamic>{};
+        final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+        final count = (profile['reward_ad_reset_date'] == today ? (int.tryParse('${profile['daily_reward_ad_count']}') ?? 0) : 0).clamp(0, dailyLimit);
+        final ready = snapshot.hasData && !snapshot.hasError;
+        final exhausted = ready && count >= dailyLimit;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('무료 포인트 충전', style: TextStyle(color: text, fontSize: 18, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Text('광고를 보고 100P를 받아보세요.', style: TextStyle(color: muted, fontSize: 14)),
+          const SizedBox(height: 18),
+          Container(padding: const EdgeInsets.all(20), decoration: BoxDecoration(border: Border.all(color: border), borderRadius: BorderRadius.circular(16)), child: Column(children: [
+            Row(children: [
+              Expanded(child: Column(children: [Text('광고 1회당', style: TextStyle(color: muted, fontSize: 13)), const SizedBox(height: 8), const Text('+100P', style: TextStyle(color: primaryDarkColor, fontSize: 24, fontWeight: FontWeight.w600))])),
+              Container(width: 1, height: 44, color: border),
+              Expanded(child: Column(children: [Text('오늘 남은 횟수', style: TextStyle(color: muted, fontSize: 13)), const SizedBox(height: 8), Text(ready ? '${dailyLimit-count}회' : '—', style: TextStyle(color: text, fontSize: 24, fontWeight: FontWeight.w600))])),
+            ]),
+            const SizedBox(height: 28),
+            Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text('오늘 충전 횟수', style: TextStyle(color: muted, fontSize: 14)), Text(ready ? '$count / $dailyLimit회' : snapshot.hasError ? '조회 실패' : '조회 중…', style: const TextStyle(color: primaryDarkColor, fontWeight: FontWeight.w600))]),
+            const SizedBox(height: 10),
+            ClipRRect(borderRadius: BorderRadius.circular(8), child: LinearProgressIndicator(value: ready ? count / dailyLimit : 0, minHeight: 7, backgroundColor: border, color: primaryDarkColor)),
+            const SizedBox(height: 24),
+            SizedBox(width: double.infinity, child: ElevatedButton(onPressed: !ready || exhausted || _isLoadingAd || _isRewardProcessing ? null : _showRewardAd, style: ElevatedButton.styleFrom(backgroundColor: primaryDarkColor, foregroundColor: Colors.white, elevation: 0, padding: const EdgeInsets.symmetric(vertical: 17), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))), child: Text(exhausted ? '오늘 충전 완료' : _isRewardProcessing ? '포인트 지급 중…' : _isLoadingAd ? '광고 준비 중…' : '광고 보고 +100P', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)))),
+            const SizedBox(height: 12),
+            Text('충전 횟수는 매일 자정에 초기화됩니다.', textAlign: TextAlign.center, style: TextStyle(color: muted, fontSize: 12)),
+          ])),
+        ]);
       },
     );
   }
-
-  Widget _rewardInfo(
-      String title,
-      String value,
-      IconData icon,
-      ) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    final textColor = isDark ? Colors.white : darkText;
-
-    final subTextColor = isDark
-        ? const Color(0xFFB0BEC5)
-        : subText;
-
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(
-          icon,
-          color: primaryDarkColor,
-          size: 17,
-        ),
-        const SizedBox(width: 7),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              title,
-              style: TextStyle(
-                color: subTextColor,
-                fontSize: 9,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              value,
-              style: TextStyle(
-                color: textColor,
-                fontSize: 13,
-                fontWeight: FontWeight.w900,
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }  // ============================================================
-  // FREE CHARGE SECTION
-  // ============================================================
-
-  // ============================================================
-  // SNACK
-  // ============================================================
 
   void _showSnack(String message) {
     if (!mounted) return;
@@ -1011,7 +577,7 @@ class _PointPageState extends State<PointPage> {
           message,
           style: TextStyle(
             color: isDark
-                ? const Color(0xFF17212B)
+                ? const Color(0xFF435563)
                 : Colors.white,
             fontWeight: FontWeight.w700,
           ),
@@ -1033,75 +599,25 @@ class _PointPageState extends State<PointPage> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    final backgroundColor = isDark
-        ? const Color(0xFF0F172A)
-        : bgColor;
-
-    final textColor = isDark ? Colors.white : darkText;
-
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final background = dark ? const Color(0xFF121212) : Colors.white;
+    final text = dark ? Colors.white : darkText;
     return Scaffold(
-      backgroundColor: backgroundColor,
-      body: SafeArea(
-        child: CustomScrollView(
-          physics: const BouncingScrollPhysics(),
-          slivers: [
-            SliverAppBar(
-              backgroundColor: backgroundColor,
-              surfaceTintColor: Colors.transparent,
-              elevation: 0,
-              pinned: false,
-              automaticallyImplyLeading: true,
-              expandedHeight: 92,
-              flexibleSpace: FlexibleSpaceBar(
-                background: Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    20,
-                    25,
-                    20,
-                    10,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '포인트',
-                        style: TextStyle(
-                          color: textColor,
-                          fontSize: 28,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: -1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(
-                20,
-                0,
-                20,
-                40,
-              ),
-              sliver: SliverList(
-                delegate: SliverChildListDelegate(
-                  [
-                    _buildPointCard(),
-                    const SizedBox(height: 18),
-                    _buildRewardSection(),
-
-                    // 하단 '더 많은 포인트 받기' 광고 영역 제거
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
+      backgroundColor: background,
+      appBar: AppBar(
+        backgroundColor: background, surfaceTintColor: Colors.transparent,
+        foregroundColor: text, elevation: 0, centerTitle: true,
+        title: const Text('포인트', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
       ),
+      body: SafeArea(top: false, child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+        children: [
+          _buildPointCard(),
+          const Divider(height: 1, color: Color(0xFFEDF1F4)),
+          const SizedBox(height: 24),
+          _buildRewardSection(),
+        ],
+      )),
     );
   }
 }

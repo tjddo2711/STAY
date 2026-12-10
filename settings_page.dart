@@ -7,7 +7,7 @@ import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import 'login_page.dart';
 import 'main.dart'; // pointColor와 RootScreen 등을 참조하기 위함
-
+import 'package:shared_preferences/shared_preferences.dart';
 // 로컬 알림 플러그인 전역 인스턴스
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
 
@@ -48,35 +48,54 @@ class _SettingsPageState extends State<SettingsPage> {
     super.dispose();
   }
 
-  void _changeDarkMode(bool value) {
-    themeModeNotifier.value =
-    value ? ThemeMode.dark : ThemeMode.light;
+  Future<void> _changeDarkMode(bool value) async {
+    try {
+      // 1. 테마 설정을 먼저 저장
+      final prefs = await SharedPreferences.getInstance();
 
-    if (!mounted) return;
+      final bool saved = await prefs.setBool(
+        'isDarkMode',
+        value,
+      );
 
-    setState(() {
-      _isDarkMode = value;
-    });
+      if (!saved) {
+        debugPrint('❌ 다크모드 설정 저장 실패');
+        return;
+      }
 
-    widget.onDarkModeChanged?.call(value);
+      // 2. 저장된 값 다시 확인
+      final bool? checkValue = prefs.getBool('isDarkMode');
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        backgroundColor:
-        value ? const Color(0xFF2A2A2A) : Colors.white,
-        content: Text(
-          value
-              ? '다크 모드가 적용되었습니다.'
-              : '라이트 모드가 적용되었습니다.',
-          style: TextStyle(
-            color: value ? Colors.white : Colors.black87,
+      debugPrint('다크모드 저장 결과: $checkValue');
+
+      // 3. 전역 테마 변경
+      themeModeNotifier.value = value
+          ? ThemeMode.dark
+          : ThemeMode.light;
+
+      // 4. 화면 상태 갱신
+      if (!mounted) return;
+
+      setState(() {
+        _isDarkMode = value;
+      });
+
+      // 5. 기존 콜백 유지
+      widget.onDarkModeChanged?.call(value);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            value ? '다크모드가 적용되었습니다.' : '라이트모드가 적용되었습니다.',
           ),
+          duration: const Duration(seconds: 1),
         ),
-      ),
-    );
-  }
-
-  void _onThemeChanged() {
+      );
+    } catch (e, stackTrace) {
+      debugPrint('❌ 다크모드 저장 오류: $e');
+      debugPrint('$stackTrace');
+    }
+  }  void _onThemeChanged() {
     if (!mounted) return;
 
     setState(() {
