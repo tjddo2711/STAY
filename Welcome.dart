@@ -46,9 +46,6 @@ class _WelcomePageState extends State<WelcomePage> {
     'ESFP',
   };
 
-  // ==================================================
-  // 안내 메시지
-  // ==================================================
 
   void _showMessage(String message) {
     if (!mounted) return;
@@ -62,9 +59,6 @@ class _WelcomePageState extends State<WelcomePage> {
       );
   }
 
-  // ==================================================
-  // 좌표 변환
-  // ==================================================
 
   double? _parseCoordinate(dynamic value) {
     if (value == null) return null;
@@ -104,9 +98,6 @@ class _WelcomePageState extends State<WelcomePage> {
     return true;
   }
 
-  // ==================================================
-  // 집 위치 선택
-  // ==================================================
 
   Future<void> _openHomeLocationPicker() async {
     if (_isSaving || _isPickingLocation || !mounted) {
@@ -147,7 +138,6 @@ class _WelcomePageState extends State<WelcomePage> {
         final Map<dynamic, dynamic> targetMap =
         innerLocation is Map ? innerLocation : result;
 
-        // 비어 있지 않은 장소명 우선 사용
         final names = [
           targetMap['name'],
           targetMap['location_name'],
@@ -171,14 +161,14 @@ class _WelcomePageState extends State<WelcomePage> {
           }
         }
 
-        // 다양한 지도 반환 형식 지원
         lat = _parseCoordinate(targetMap['latitude']) ??
             _parseCoordinate(targetMap['lat']) ??
             _parseCoordinate(targetMap['place_lat']) ??
             _parseCoordinate(targetMap['home_lat']) ??
             _parseCoordinate(result['latitude']) ??
             _parseCoordinate(result['lat']) ??
-            _parseCoordinate(result['place_lat']);
+            _parseCoordinate(result['place_lat']) ??
+            _parseCoordinate(result['home_lat']);
 
         lng = _parseCoordinate(targetMap['longitude']) ??
             _parseCoordinate(targetMap['lng']) ??
@@ -186,12 +176,12 @@ class _WelcomePageState extends State<WelcomePage> {
             _parseCoordinate(targetMap['home_lng']) ??
             _parseCoordinate(result['longitude']) ??
             _parseCoordinate(result['lng']) ??
-            _parseCoordinate(result['place_lng']);
+            _parseCoordinate(result['place_lng']) ??
+            _parseCoordinate(result['home_lng']);
       } else if (result is String) {
         selectedName = result.trim();
       }
 
-      // 잘못된 좌표 저장 방지
       if (!_isValidLocation(lat, lng)) {
         _showMessage(
           '위치 정보를 확인할 수 없습니다. '
@@ -228,9 +218,6 @@ class _WelcomePageState extends State<WelcomePage> {
     }
   }
 
-  // ==================================================
-  // 사용자 정보 저장 및 메인 화면 이동
-  // ==================================================
 
   Future<void> _saveAndGoHome() async {
     if (_isSaving || _isPickingLocation || !mounted) {
@@ -244,7 +231,6 @@ class _WelcomePageState extends State<WelcomePage> {
     final String mbti =
     _mbtiController.text.trim().toUpperCase();
 
-    // 필수 정보 확인
     if (name.isEmpty || goal.isEmpty || mbti.isEmpty) {
       _showMessage(
         '이름, 현재 목표, MBTI는 모두 입력해주세요!',
@@ -253,7 +239,6 @@ class _WelcomePageState extends State<WelcomePage> {
       return;
     }
 
-    // MBTI 유효성 검사
     if (!_validMbtiTypes.contains(mbti)) {
       _showMessage(
         '올바른 MBTI를 입력해주세요. 예: INTJ',
@@ -262,7 +247,6 @@ class _WelcomePageState extends State<WelcomePage> {
       return;
     }
 
-    // 집 위치 및 좌표 확인
     if (_homeAddress.isEmpty ||
         !_isValidLocation(_homeLat, _homeLng)) {
       _showMessage(
@@ -294,7 +278,6 @@ class _WelcomePageState extends State<WelcomePage> {
         .collection('user_profile')
         .doc('current');
 
-    // 로그인 방식 확인
     String provider = 'email';
 
     for (final info in currentUser.providerData) {
@@ -311,8 +294,6 @@ class _WelcomePageState extends State<WelcomePage> {
     });
 
     try {
-      // Firestore 트랜잭션 사용
-      // 기존 사용자 포인트 및 정보 초기화 방지
       await FirebaseFirestore.instance.runTransaction(
             (transaction) async {
           final snapshot =
@@ -332,26 +313,24 @@ class _WelcomePageState extends State<WelcomePage> {
             'updated_at': FieldValue.serverTimestamp(),
           };
 
-          // 이메일이 존재하는 경우에만 갱신
           if (currentUser.email != null) {
             profileData['email'] = currentUser.email!;
           } else if (!existingData.containsKey('email')) {
             profileData['email'] = '';
           }
 
-          // 기존 포인트 유지
-          // 포인트 필드가 없는 신규 사용자만 0P 설정
           if (!existingData.containsKey('point') ||
               existingData['point'] == null) {
-            profileData['point'] = 0;
+            final legacyPoints = existingData['points'];
+            profileData['point'] = legacyPoints is num
+                ? legacyPoints.toInt()
+                : int.tryParse(legacyPoints?.toString().trim() ?? '') ?? 0;
           }
 
-          // 기존 성별 정보 유지
           if (!existingData.containsKey('gender')) {
             profileData['gender'] = '';
           }
 
-          // 기존 가입 날짜 유지
           if (!existingData.containsKey('created_at') ||
               existingData['created_at'] == null) {
             profileData['created_at'] =
@@ -368,7 +347,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
       if (!mounted) return;
 
-      // 저장 중 로그인 계정이 변경된 경우 이동 방지
       if (FirebaseAuth.instance.currentUser?.uid != uid) {
         _showMessage(
           '로그인 상태가 변경되었습니다. '
@@ -402,9 +380,6 @@ class _WelcomePageState extends State<WelcomePage> {
     }
   }
 
-  // ==================================================
-  // 컨트롤러 정리
-  // ==================================================
 
   @override
   void dispose() {
@@ -415,10 +390,6 @@ class _WelcomePageState extends State<WelcomePage> {
     super.dispose();
   }
 
-  // ==================================================
-  // 웰컴 화면
-  // 기존 디자인 그대로 유지
-  // ==================================================
 
   @override
   Widget build(BuildContext context) {
@@ -468,7 +439,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
               const SizedBox(height: 28),
 
-              // 이름
               _buildInputLabel('이름'),
 
               _buildTextField(
@@ -478,7 +448,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
               const SizedBox(height: 20),
 
-              // 현재 목표
               _buildInputLabel('현재 목표'),
 
               _buildTextField(
@@ -488,7 +457,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
               const SizedBox(height: 20),
 
-              // MBTI
               _buildInputLabel('MBTI'),
 
               _buildTextField(
@@ -500,7 +468,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
               const SizedBox(height: 20),
 
-              // 집 주소
               _buildInputLabel('집 주소'),
 
               Material(
@@ -574,7 +541,6 @@ class _WelcomePageState extends State<WelcomePage> {
 
               const SizedBox(height: 32),
 
-              // STAY 시작하기 버튼
               SizedBox(
                 width: double.infinity,
                 height: 56,
@@ -617,9 +583,6 @@ class _WelcomePageState extends State<WelcomePage> {
     );
   }
 
-  // ==================================================
-  // 입력 항목 제목
-  // ==================================================
 
   Widget _buildInputLabel(String label) {
     return Padding(
@@ -635,9 +598,6 @@ class _WelcomePageState extends State<WelcomePage> {
     );
   }
 
-  // ==================================================
-  // 입력 필드
-  // ==================================================
 
   Widget _buildTextField(
       TextEditingController controller,

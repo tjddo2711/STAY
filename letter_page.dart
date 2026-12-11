@@ -51,9 +51,6 @@ class _ReportHistoryPageState
       ? const Color(0xFF20343E)
       : const Color(0xFFEFF8FC);
 
-  // ─────────────────────────────────────
-  // Firebase 피드백 컬렉션
-  // ─────────────────────────────────────
 
   CollectionReference<Map<String, dynamic>>?
   get _feedbackRef {
@@ -68,9 +65,6 @@ class _ReportHistoryPageState
         .collection('ai_feedback_diaries');
   }
 
-  // ─────────────────────────────────────
-  // 날짜 변환
-  // ─────────────────────────────────────
 
   DateTime? _parseDate(dynamic rawDate) {
     if (rawDate is Timestamp) {
@@ -122,9 +116,6 @@ class _ReportHistoryPageState
         .format(date);
   }
 
-  // ─────────────────────────────────────
-  // 피드백 내용 가져오기
-  // ─────────────────────────────────────
 
   String _getContent(Map<String, dynamic> data) {
     final content =
@@ -137,9 +128,6 @@ class _ReportHistoryPageState
     return content;
   }
 
-  // ─────────────────────────────────────
-  // 스낵바
-  // ─────────────────────────────────────
 
   void _showSnackBar(String message) {
     if (!mounted) return;
@@ -158,9 +146,6 @@ class _ReportHistoryPageState
       );
   }
 
-  // ─────────────────────────────────────
-  // 피드백 삭제
-  // ─────────────────────────────────────
 
   Future<void> _deleteAiFeedback(
       String documentId,
@@ -189,9 +174,6 @@ class _ReportHistoryPageState
     }
   }
 
-  // ─────────────────────────────────────
-  // 삭제 확인 팝업
-  // ─────────────────────────────────────
 
   Future<void> _showDeleteConfirmDialog(
       String documentId,
@@ -262,9 +244,6 @@ class _ReportHistoryPageState
     }
   }
 
-  // ─────────────────────────────────────
-  // 상단 제목
-  // ─────────────────────────────────────
 
   Widget _buildHeader() {
     return Padding(
@@ -300,9 +279,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 날짜 카드
-  // ─────────────────────────────────────
 
   Widget _buildDateCard(DateTime? date) {
     return Container(
@@ -341,9 +317,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 편지 목록 카드
-  // ─────────────────────────────────────
 
   Widget _buildLetterCard(
       QueryDocumentSnapshot<Map<String, dynamic>> doc,
@@ -372,7 +345,6 @@ class _ReportHistoryPageState
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
 
-          // 날짜, 제목, 삭제 버튼
           Row(
             crossAxisAlignment:
             CrossAxisAlignment.center,
@@ -436,7 +408,6 @@ class _ReportHistoryPageState
 
           const SizedBox(height: 20),
 
-          // 편지 내용 미리보기
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () {
@@ -461,7 +432,6 @@ class _ReportHistoryPageState
 
           const SizedBox(height: 16),
 
-          // 편지 읽기 버튼
           SizedBox(
             width: double.infinity,
             height: 49,
@@ -508,9 +478,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 편지 상세 보기
-  // ─────────────────────────────────────
 
   void _showLetterDetail(
       DateTime? date,
@@ -546,7 +513,6 @@ class _ReportHistoryPageState
                 CrossAxisAlignment.start,
                 children: [
 
-                  // 상단 손잡이
                   Center(
                     child: Container(
                       width: 38,
@@ -561,7 +527,6 @@ class _ReportHistoryPageState
 
                   const SizedBox(height: 26),
 
-                  // 편지 제목
                   Row(
                     children: [
                       _buildDateCard(date),
@@ -620,7 +585,6 @@ class _ReportHistoryPageState
 
                   const SizedBox(height: 24),
 
-                  // 전체 편지 내용
                   Expanded(
                     child: SingleChildScrollView(
                       physics:
@@ -643,7 +607,6 @@ class _ReportHistoryPageState
 
                   const SizedBox(height: 22),
 
-                  // 닫기 버튼
                   SizedBox(
                     width: double.infinity,
                     height: 52,
@@ -679,9 +642,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 편지가 없을 때
-  // ─────────────────────────────────────
 
   Widget _buildEmptyState() {
     return Padding(
@@ -734,9 +694,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 오류 화면
-  // ─────────────────────────────────────
 
   Widget _buildErrorState() {
     return Padding(
@@ -781,9 +738,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // Firebase 실시간 편지 목록
-  // ─────────────────────────────────────
 
   Widget _buildLetterList() {
     final ref = _feedbackRef;
@@ -900,9 +854,6 @@ class _ReportHistoryPageState
     );
   }
 
-  // ─────────────────────────────────────
-  // 전체 화면
-  // ─────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {

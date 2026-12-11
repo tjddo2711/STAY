@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:ui';
+import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
@@ -52,7 +52,6 @@ class _CameraTimerPageState
     with WidgetsBindingObserver {
 
   CameraController? _cameraController;
-  PoseDetector? _poseDetector;
 
   List<CameraDescription> _cameras = [];
   int _cameraIndex = 0;
@@ -76,7 +75,6 @@ class _CameraTimerPageState
   bool _frameBusy = false;
   bool _foreground = true;
 
-  // 포인트 및 광고 처리 상태
   bool _pointProcessing = false;
   bool _adShowing = false;
   bool _finishing = false;
@@ -84,7 +82,6 @@ class _CameraTimerPageState
   static const int _penaltyPoints = 500;
   static const int _adRewardPoints = 100;
 
-  // Android 보상형 테스트 광고 ID
   static const String _rewardedAdUnitId =
       'ca-app-pub-3940256099942544/5224354917';
 
@@ -98,7 +95,24 @@ class _CameraTimerPageState
   double? _baselineLat;
   double? _baselineLng;
 
-  Map<PoseLandmarkType, Offset> _previousPose = {};
+  static const int _motionGridWidth = 80;
+  static const int _motionGridHeight = 60;
+  static const int _motionSampleIntervalMs = 500;
+  static const int _inactivityLimitMs = 10 * 60 * 1000;
+  static const int _motionPixelThreshold = 18;
+  static const double _motionChangedRatio = 0.015;
+
+  Uint8List? _previousLuma;
+  int? _lastMotionSampleAt;
+  int _previousImageWidth = 0;
+  int _previousImageHeight = 0;
+
+  void _resetMotionBaseline() {
+    _previousLuma = null;
+    _lastMotionSampleAt = null;
+    _previousImageWidth = 0;
+    _previousImageHeight = 0;
+  }
 
   Route<dynamic>? _warningRoute;
   String? _warningKind;
@@ -142,9 +156,6 @@ class _CameraTimerPageState
     unawaited(_initialize());
   }
 
-  // ==================================================
-  // 초기화
-  // ==================================================
 
   Future<void> _initialize() async {
     try {
@@ -245,9 +256,6 @@ class _CameraTimerPageState
     );
   }
 
-  // ==================================================
-  // 카메라
-  // ==================================================
 
   Future<void> _initializeCamera() async {
     if (_cameraBusy || _finished) return;
@@ -289,13 +297,7 @@ class _CameraTimerPageState
 
       if (!mounted || _finished) return;
 
-      _poseDetector ??= PoseDetector(
-        options: PoseDetectorOptions(
-          mode: PoseDetectionMode.stream,
-        ),
-      );
-
-      _previousPose.clear();
+      _resetMotionBaseline();
 
       _lastFrame = _monotonic.elapsedMilliseconds;
 
@@ -312,116 +314,85 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 자세 및 움직임 분석
-  // ==================================================
 
-  Future<void> _processFrame(
-      CameraImage image,
-      ) async {
-
-    if (_frameBusy ||
-        _finished ||
-        _cameraBusy ||
-        !_foreground ||
-        _adShowing ||
-        _pointProcessing ||
-        _finishing) {
+  void _processFrame(CameraImage image) {
+    if (_finished || !mounted || _cameraBusy || !_foreground ||
+        _adShowing || _pointProcessing || _finishing ||
+        _warningKind == 'cancel') {
+      _resetMotionBaseline();
       return;
     }
+    if (_frameBusy) return;
 
+    final now = _monotonic.elapsedMilliseconds;
+    final lastSample = _lastMotionSampleAt;
+    if (lastSample != null &&
+        now - lastSample < _motionSampleIntervalMs) {
+      return;
+    }
     _frameBusy = true;
+    _lastMotionSampleAt = now;
 
     try {
-      final controller = _cameraController;
-
-      if (controller == null) return;
-
-      final orientation = {
-        DeviceOrientation.portraitUp: 0,
-        DeviceOrientation.landscapeLeft: 90,
-        DeviceOrientation.portraitDown: 180,
-        DeviceOrientation.landscapeRight: 270,
-      }[controller.value.deviceOrientation] ?? 0;
-
-      final sensor =
-          controller.description.sensorOrientation;
-
-      final rotation =
-      InputImageRotationValue.fromRawValue(
-        controller.description.lensDirection ==
-            CameraLensDirection.front
-            ? (sensor + orientation) % 360
-            : (sensor - orientation + 360) % 360,
-      );
-
-      if (rotation == null ||
-          image.format.group !=
-              ImageFormatGroup.nv21 ||
-          image.planes.length != 1) {
-
-        throw StateError(
-          '지원되지 않는 카메라 영상 형식',
-        );
+      if (image.format.group != ImageFormatGroup.nv21 &&
+          image.format.group != ImageFormatGroup.yuv420) {
+        throw StateError('지원되지 않는 카메라 영상 형식');
+      }
+      if (image.planes.isEmpty || image.width <= 0 || image.height <= 0) {
+        throw StateError('카메라 밝기 데이터 없음');
       }
 
-      final input = InputImage.fromBytes(
-        bytes: image.planes.first.bytes,
-        metadata: InputImageMetadata(
-          size: Size(
-            image.width.toDouble(),
-            image.height.toDouble(),
-          ),
-          rotation: rotation,
-          format: InputImageFormat.nv21,
-          bytesPerRow:
-          image.planes.first.bytesPerRow,
-        ),
-      );
-
-      final poses =
-      await _poseDetector!.processImage(input);
-
-      if (_finished || !mounted) return;
-
-      _lastFrame = _monotonic.elapsedMilliseconds;
-
-      if (poses.isEmpty) {
-        _previousPose.clear();
-        return;
+      final plane = image.planes.first;
+      final bytes = plane.bytes;
+      final rowStride = plane.bytesPerRow;
+      final pixelStride = plane.bytesPerPixel ?? 1;
+      if (rowStride <= 0 || pixelStride <= 0 ||
+          (image.width - 1) * pixelStride >= rowStride ||
+          (image.height - 1) * rowStride +
+              (image.width - 1) * pixelStride >= bytes.length) {
+        throw StateError('잘못된 카메라 밝기 데이터 크기');
       }
 
-      final next = <PoseLandmarkType, Offset>{};
+      final current = Uint8List(_motionGridWidth * _motionGridHeight);
+      int index = 0;
+      for (int gy = 0; gy < _motionGridHeight; gy++) {
+        final y = ((2 * gy + 1) * image.height) ~/ (2 * _motionGridHeight);
+        final row = y * rowStride;
+        for (int gx = 0; gx < _motionGridWidth; gx++) {
+          final x = ((2 * gx + 1) * image.width) ~/ (2 * _motionGridWidth);
+          current[index++] = bytes[row + x * pixelStride];
+        }
+      }
 
-      for (final entry
-      in poses.first.landmarks.entries) {
+      final previous = _previousLuma;
+      final sameSize = _previousImageWidth == image.width &&
+          _previousImageHeight == image.height;
+      if (previous != null && sameSize) {
+        int signedSum = 0;
+        for (int i = 0; i < current.length; i++) {
+          signedSum += current[i] - previous[i];
+        }
+        final globalShift = signedSum / current.length;
 
-        if (entry.value.likelihood < 0.6) {
-          continue;
+        int changed = 0;
+        for (int i = 0; i < current.length; i++) {
+          final difference =
+          (current[i] - previous[i] - globalShift).abs();
+          if (difference >= _motionPixelThreshold) changed++;
         }
 
-        next[entry.key] = Offset(
-          entry.value.x,
-          entry.value.y,
-        );
+        if (changed / current.length >= _motionChangedRatio) {
+          _lastMovement = now;
+        }
       }
 
-      if (next.entries.any(
-            (entry) =>
-        _previousPose.containsKey(entry.key) &&
-            (entry.value -
-                _previousPose[entry.key]!)
-                .distance >
-                8,
-      )) {
-        _lastMovement = _lastFrame;
-      }
-
-      _previousPose = next;
-
+      _previousLuma = current;
+      _previousImageWidth = image.width;
+      _previousImageHeight = image.height;
+      _lastFrame = now;
     } catch (e) {
-      debugPrint('영상 분석 오류: $e');
-
+      debugPrint('영상 움직임 분석 오류: $e');
+      _previousLuma = null;
     } finally {
       _frameBusy = false;
     }
@@ -450,9 +421,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 포인트 공통 처리
-  // ==================================================
 
   int _parsePoint(dynamic value) {
     final int point = value is num
@@ -485,9 +453,6 @@ class _CameraTimerPageState
     );
   }
 
-  // ==================================================
-  // 보상형 광고
-  // ==================================================
 
   Future<bool> _watchRewardedAd() async {
     if (_adShowing ||
@@ -516,8 +481,6 @@ class _CameraTimerPageState
     }
 
     try {
-      // 메인 앱에서 MobileAds.initialize()가
-      // 완료되어 있어야 합니다.
 
       loadTimeout = Timer(
         const Duration(seconds: 30),
@@ -619,6 +582,7 @@ class _CameraTimerPageState
       loadTimeout?.cancel();
 
       _adShowing = false;
+      _resetMotionBaseline();
 
       _lastFrame =
           _monotonic.elapsedMilliseconds;
@@ -628,9 +592,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 광고 1회 완료 시 100P 지급
-  // ==================================================
 
   Future<bool> _creditAdReward(
       String rewardId,
@@ -654,7 +615,6 @@ class _CameraTimerPageState
         final profileSnapshot =
         await tx.get(_profile);
 
-        // 동일 광고 지급 중복 방지
         if (rewardSnapshot.exists) return;
 
         final balance = _parsePoint(
@@ -712,7 +672,6 @@ class _CameraTimerPageState
       return false;
     }
 
-    // 동일 ID로 재시도하여 중복 지급 방지
     bool saved = false;
 
     for (int attempt = 0;
@@ -738,9 +697,6 @@ class _CameraTimerPageState
     return true;
   }
 
-  // ==================================================
-  // 포인트 부족 팝업
-  // ==================================================
 
   Future<bool> _showPointShortageDialog({
     required int balance,
@@ -1006,10 +962,6 @@ class _CameraTimerPageState
     );
   }
 
-  // ==================================================
-  // 필요한 포인트를 확보할 때까지 광고 충전
-  // 이 함수 자체에서는 포인트를 차감하지 않음
-  // ==================================================
 
   Future<bool> _ensurePoints(
       int requiredPoints,
@@ -1035,7 +987,6 @@ class _CameraTimerPageState
         final balance =
         await _getCurrentPoints();
 
-        // 포인트가 충분하면 통과
         if (balance >= requiredPoints) {
           return true;
         }
@@ -1060,8 +1011,6 @@ class _CameraTimerPageState
         }
 
         if (!earned) {
-          // 지급 실패 시 실제 잔액을 다시 확인하고
-          // 부족 팝업에서 재시도하거나 취소 가능
           continue;
         }
       }
@@ -1079,6 +1028,7 @@ class _CameraTimerPageState
 
     } finally {
       _pointProcessing = false;
+      _resetMotionBaseline();
 
       _lastFrame =
           _monotonic.elapsedMilliseconds;
@@ -1088,10 +1038,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 일반 포인트 사용 공통 함수
-  // 잔액 부족 시 광고 충전 후 차감
-  // ==================================================
 
   Future<bool> _payWithTopUp(
       int requiredPoints,
@@ -1133,8 +1079,6 @@ class _CameraTimerPageState
             snapshot.data()?['point'],
           );
 
-          // 광고 완료 후 다른 곳에서 포인트를
-          // 사용한 경우에도 마이너스 차감 금지
           if (balance < requiredPoints) {
             return false;
           }
@@ -1164,9 +1108,6 @@ class _CameraTimerPageState
     return false;
   }
 
-  // ==================================================
-  // 위치 및 무결성 검사
-  // ==================================================
 
   Future<void> _checkIntegrity() async {
     if (_busy ||
@@ -1332,12 +1273,10 @@ class _CameraTimerPageState
           _warningKind == null &&
           !_cameraBusy) {
 
-        // 10분(600,000ms) 동안 움직임이 없으면 팝업 표시
         if (_monotonic.elapsedMilliseconds -
             _lastMovement >=
-            600000) {
+            _inactivityLimitMs) {
 
-          // 집중 확인 팝업, 응답 제한 시간 5분
           _warn('inactive', 300);
 
         } else {
@@ -1358,9 +1297,6 @@ class _CameraTimerPageState
       _busy = false;
     }
   }
-  // ==================================================
-  // 시간
-  // ==================================================
 
   void _updateTime() {
     if (!mounted || _finished) return;
@@ -1373,9 +1309,6 @@ class _CameraTimerPageState
           '${((_totalElapsed % 3600) ~/ 60).toString().padLeft(2, '0')}:'
           '${(_totalElapsed % 60).toString().padLeft(2, '0')}';
 
-  // ==================================================
-  // 경고창
-  // ==================================================
 
   void _closeWarning([String? kind]) {
     if (kind != null &&
@@ -1503,7 +1436,7 @@ class _CameraTimerPageState
 
             final String message = location
                 ? '지정 장소에서 100m 이상 벗어났습니다.\n100m 이내로 돌아오면 다시 이어서 학습할 수 있어요.'
-                : '10분 동안 움직임이 감지되지 않았습니다.\n지금도 집중 중이라면 아래 버튼을 눌러 계속 진행해 주세요.';
+                : '${_inactivityLimitMs ~/ 60000}분 동안 움직임이 감지되지 않았습니다.\n지금도 집중 중이라면 아래 버튼을 눌러 계속 진행해 주세요.';
 
             final String badgeText =
             location ? '위치 확인 필요' : '집중 상태 확인';
@@ -1720,9 +1653,6 @@ class _CameraTimerPageState
       ).push(route),
     );
   }
-  // ==================================================
-  // 중도 해제 사유 입력
-  // ==================================================
 
   Future<void> _cancelSession() async {
     if (_finished ||
@@ -1742,7 +1672,6 @@ class _CameraTimerPageState
     const Color primaryColor =
     Color(0xFF38BDF8);
 
-    // 일반 모드에서 진행한 시간까지 포함
     final bool willDeductPoints =
     !(_ready &&
         _locationVerified &&
@@ -2046,8 +1975,6 @@ class _CameraTimerPageState
 
     } finally {
 
-      // 광고 취소 또는 종료 실패 시
-      // 기존 가로 카메라 화면 복구
 
       if (mounted && !_finished) {
 
@@ -2067,6 +1994,7 @@ class _CameraTimerPageState
           _warningRoute = null;
         }
 
+        _resetMotionBaseline();
         _lastFrame =
             _monotonic.elapsedMilliseconds;
 
@@ -2096,9 +2024,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 학습 종료 기록
-  // ==================================================
 
   Map<String, dynamic> _buildFinishData(
       bool success,
@@ -2143,9 +2068,6 @@ class _CameraTimerPageState
     };
   }
 
-  // ==================================================
-  // 학습 종료 및 포인트 차감
-  // ==================================================
 
   Future<void> _finish(
       bool success,
@@ -2155,7 +2077,6 @@ class _CameraTimerPageState
 
     if (_finished || _finishing) return;
 
-    // 일반 모드와 강제 모드의 전체 누적시간 기준
     if (success && _totalElapsed < 3600) {
       success = false;
       reason = '최소 학습 시간 미달';
@@ -2195,14 +2116,11 @@ class _CameraTimerPageState
 
         if (interactivePayment && !success) {
 
-          // 500P가 부족하면 광고 충전
           final enough =
           await _ensurePoints(_penaltyPoints);
 
           if (!enough) {
 
-            // 광고 취소 시 차감 없이
-            // 기존 학습 화면으로 복귀
             return;
           }
 
@@ -2222,7 +2140,6 @@ class _CameraTimerPageState
           final profile =
           await tx.get(_profile);
 
-          // 중복 종료 및 중복 차감 방지
           if (session.data()?[
           'camera_finalized'] ==
               true) {
@@ -2270,23 +2187,15 @@ class _CameraTimerPageState
             return 'finalized';
           }
 
-          // =======================================
-          // 포인트가 부족하면 절대 차감하지 않음
-          // =======================================
 
           if (balance < _penaltyPoints) {
 
             if (interactivePayment) {
 
-              // 광고 충전 후 다른 곳에서
-              // 포인트를 사용한 경우
-              // 다시 잔액 충전 진행
 
               return 'insufficient';
             }
 
-            // 강제 종료, 권한 오류, 시간 초과 등
-            // 자동 실패 시 차감 대기 기록
 
             tx.set(
               _session,
@@ -2315,7 +2224,6 @@ class _CameraTimerPageState
           final newBalance =
               balance - _penaltyPoints;
 
-          // 최종 마이너스 차단
           if (newBalance < 0) {
             return 'insufficient';
           }
@@ -2359,7 +2267,6 @@ class _CameraTimerPageState
             return;
           }
 
-          // 포인트가 부족하면 다시 광고 충전
           continue;
         }
 
@@ -2390,9 +2297,6 @@ class _CameraTimerPageState
         return;
       }
 
-      // 자동 실패 기록은 유지하고
-      // 네트워크 오류로 포인트가 음수가
-      // 되는 일을 방지
 
       if (_user != null) {
         try {
@@ -2486,8 +2390,8 @@ class _CameraTimerPageState
 
       } else if (mounted && !_finished) {
 
-        // 광고 취소 시 학습 화면 복구
 
+        _resetMotionBaseline();
         _lastFrame =
             _monotonic.elapsedMilliseconds;
 
@@ -2532,9 +2436,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 앱 생명주기
-  // ==================================================
 
   @override
   void didChangeAppLifecycleState(
@@ -2548,7 +2449,6 @@ class _CameraTimerPageState
     _foreground =
         state == AppLifecycleState.resumed;
 
-    // 광고 재생 중에는 앱 이탈로 판단하지 않음
     if (_adShowing) {
       _clock.stop();
       return;
@@ -2576,9 +2476,6 @@ class _CameraTimerPageState
     }
   }
 
-  // ==================================================
-  // 종료 정리
-  // ==================================================
 
   @override
   void dispose() {
@@ -2644,7 +2541,7 @@ class _CameraTimerPageState
     FlutterRingtonePlayer().stop();
 
     _cameraController?.dispose();
-    _poseDetector?.close();
+    _resetMotionBaseline();
 
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.portraitUp,
@@ -2657,9 +2554,6 @@ class _CameraTimerPageState
     super.dispose();
   }
 
-  // ==================================================
-  // 기존 글래스모피즘 디자인
-  // ==================================================
 
   Widget _buildGlassmorphismContainer({
     required Widget child,
@@ -2698,9 +2592,6 @@ class _CameraTimerPageState
     );
   }
 
-  // ==================================================
-  // 강제 모드 메인 화면
-  // ==================================================
 
   @override
   Widget build(BuildContext context) {

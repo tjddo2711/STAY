@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 
-import 'map.dart'; // MapSelectionPage를 사용하기 위한 임포트
+import 'map.dart';
 
 const Color pointColor = Color(0xFF6FD0F1);
 const Color subBlue = Color(0xFF3A86FF);
@@ -24,12 +24,10 @@ class _InformPageState extends State<InformPage> {
   final TextEditingController _situationController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
 
-  // 🔥 실시간 글자 수 표기를 위한 ValueNotifier 추가
   final ValueNotifier<int> _situationLengthNotifier = ValueNotifier<int>(0);
 
   bool _isLoading = true;
 
-  // 🔥 집 주소 및 좌표 저장을 위한 변수 추가
   String _homeAddress = "";
   double _homeLat = 0.0;
   double _homeLng = 0.0;
@@ -38,7 +36,6 @@ class _InformPageState extends State<InformPage> {
   void initState() {
     super.initState();
     _loadExistingData();
-    // 텍스트가 바뀔 때마다 길이를 갱신합니다.
     _situationController.addListener(_updateSituationLength);
   }
 
@@ -53,7 +50,7 @@ class _InformPageState extends State<InformPage> {
     _goalController.dispose();
     _mbtiController.dispose();
     _situationController.dispose();
-    _situationLengthNotifier.dispose(); // 🔥 Notifier 메모리 해제
+    _situationLengthNotifier.dispose();
     _phoneController.dispose();
     super.dispose();
   }
@@ -94,7 +91,6 @@ class _InformPageState extends State<InformPage> {
     }
   }
 
-  // 🔥 맵 페이지를 열어 주소와 좌표를 선택하는 함수
   Future<void> _openLocationPicker() async {
     final result = await Navigator.push(
       context,
@@ -119,7 +115,6 @@ class _InformPageState extends State<InformPage> {
     double lng = _homeLng;
 
     if (result is Map) {
-      // 'location' 중첩 맵 구조 대응
       final dynamic innerLocation = result['location'];
       Map<String, dynamic>? targetMap;
 
@@ -143,7 +138,6 @@ class _InformPageState extends State<InformPage> {
       lng = (targetMap['longitude'] as num?)?.toDouble() ??
           (targetMap['lng'] as num?)?.toDouble() ?? _homeLng;
 
-      // 최상위 좌표 방어 코드
       if (lat == _homeLat && result['latitude'] != null) {
         lat = (result['latitude'] as num).toDouble();
       }
@@ -208,7 +202,6 @@ class _InformPageState extends State<InformPage> {
           'mbti': _mbtiController.text.trim().toUpperCase(),
           'goal': _goalController.text.trim(),
 
-          // 전화번호 저장
           'phone_number': phoneDigits,
 
           'current_situation': _situationController.text.trim(),
@@ -392,7 +385,6 @@ class _InformPageState extends State<InformPage> {
           1,
         ),
 
-        // 전화번호 입력창
         _buildPhoneField(),
 
         _buildCustomField(
@@ -435,10 +427,8 @@ class _InformPageState extends State<InformPage> {
       child: TextField(
         controller: _phoneController,
 
-        // 전화번호 입력 전용
         keyboardType: TextInputType.phone,
 
-        // 숫자와 하이픈 입력
         inputFormatters: [
           FilteringTextInputFormatter.allow(
             RegExp(r'[0-9-]'),
@@ -477,7 +467,6 @@ class _InformPageState extends State<InformPage> {
     );
   }
 
-  // 일반 입력 필드 생성 메서드
   Widget _buildCustomField(
       IconData icon, String label, TextEditingController controller, int maxLines) {
     return Container(
@@ -502,7 +491,6 @@ class _InformPageState extends State<InformPage> {
     );
   }
 
-  // 🔥 지도 연동 주소 선택 필드 위젯
   Widget _buildLocationField() {
     final bool isDark =
         Theme.of(context).brightness == Brightness.dark;
@@ -592,7 +580,6 @@ class _InformPageState extends State<InformPage> {
       ),
     );
   }
-  // 🔥 실시간 글자 수(예: 302/1,000자) 표시를 지원하는 '현재 나의 상황' 필드 위젯
   Widget _buildSituationField() {
     final bool isDark =
         Theme.of(context).brightness == Brightness.dark;

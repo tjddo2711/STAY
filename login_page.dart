@@ -2,7 +2,6 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
-import 'package:intl/intl.dart';
 
 import 'Welcome.dart';
 import 'main.dart';
@@ -25,6 +24,7 @@ class _LoginPageState extends State<LoginPage> {
   final TextEditingController _pwController = TextEditingController();
 
   bool isLoginPage = true;
+  bool _authBusy = false;
 
   final Color pointColor = const Color(0xFF6FD0F1);
   final Color signUpColor = const Color(0xFF3A86FF);
@@ -36,7 +36,27 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
+  Future<void> _runAuthAction(Future<void> Function() action) async {
+    if (_authBusy || !mounted) return;
+    _authBusy = true;
+    try {
+      await action();
+    } finally {
+      _authBusy = false;
+    }
+  }
+
+  Future<void> _signOutIfCurrent(User? user) async {
+    if (user == null || _auth.currentUser?.uid != user.uid) return;
+    try {
+      await _auth.signOut();
+    } catch (e) {
+      debugPrint("로그아웃 오류: $e");
+    }
+  }
+
   Future<void> _handleSignUp() async {
+    User? createdUser;
     try {
       final email = _emailController.text.trim();
       final password = _pwController.text.trim();
@@ -52,6 +72,7 @@ class _LoginPageState extends State<LoginPage> {
       );
 
       final user = credential.user;
+      createdUser = user;
 
       if (user == null) {
         _showError("회원가입 실패");
@@ -67,26 +88,29 @@ class _LoginPageState extends State<LoginPage> {
         provider: 'email',
       );
 
-      _showSuccess("인증 이메일 발송 완료");
+      await _auth.signOut();
+      if (!mounted) return;
 
+      _showSuccess("인증 이메일 발송 완료");
       setState(() {
         isLoginPage = true;
       });
-
     } on FirebaseAuthException catch (e) {
       if (e.code == 'email-already-in-use') {
         _showError("이미 사용중인 이메일입니다.");
       } else {
         _showError(e.message ?? "회원가입 실패");
       }
+    } catch (e) {
+      debugPrint("회원가입 오류: $e");
+      _showError("회원가입 처리 중 오류가 발생했습니다.");
+    } finally {
+      await _signOutIfCurrent(createdUser);
     }
   }
 
-  // =========================
-  // 이메일 로그인
-  // =========================
-
   Future<void> _handleLogin() async {
+    User? signedInUser;
     try {
       final email = _emailController.text.trim();
       final password = _pwController.text.trim();
@@ -102,6 +126,7 @@ class _LoginPageState extends State<LoginPage> {
       );
 
       final user = credential.user;
+      signedInUser = user;
 
       if (user == null) {
         _showError("로그인 실패");
@@ -132,21 +157,21 @@ class _LoginPageState extends State<LoginPage> {
       await _checkAndNavigateAfterLogin(currentUser);
 
     } on FirebaseAuthException catch (e) {
+      await _signOutIfCurrent(signedInUser);
       if (e.code == 'user-not-found' || e.code == 'wrong-password' || e.code == 'invalid-credential') {
         _showError("이메일 또는 비밀번호가 잘못되었습니다.");
       } else {
         _showError(e.message ?? "로그인 실패");
       }
     } catch (e) {
+      await _signOutIfCurrent(signedInUser);
       debugPrint("로그인 오류 : $e");
       _showError("로그인 중 오류가 발생했습니다.");
     }
   }
-  // =========================
-  // 구글 로그인
-  // =========================
 
   Future<void> _signInWithGoogle() async {
+    User? signedInUser;
     try {
       if (await _googleSignIn.isSignedIn()) {
         await _googleSignIn.signOut();
@@ -167,6 +192,7 @@ class _LoginPageState extends State<LoginPage> {
 
       final UserCredential userCredential = await _auth.signInWithCredential(credential);
       final user = userCredential.user;
+      signedInUser = user;
 
       if (user == null) {
         _showError("구글 로그인 실패");
@@ -183,54 +209,44 @@ class _LoginPageState extends State<LoginPage> {
       await _checkAndNavigateAfterLogin(user);
 
     } on FirebaseAuthException catch (e) {
+      await _signOutIfCurrent(signedInUser);
       debugPrint("FirebaseAuth 오류 : ${e.code}");
       _showError(e.message ?? "구글 로그인 실패");
     } catch (e, s) {
+      await _signOutIfCurrent(signedInUser);
       debugPrint("Google 로그인 오류 : $e");
       debugPrint(s.toString());
       _showError("구글 로그인 중 오류 발생");
     }
   }
 
-  // =========================
-  // Firestore 초기 데이터 생성
-  // =========================
-
   Future<void> _checkAndNavigateAfterLogin(User user) async {
-    try {
-      final profileDoc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .collection('user_profile')
-          .doc('current')
-          .get();
+    final profileDoc = await _firestore
+        .collection('users')
+        .doc(user.uid)
+        .collection('user_profile')
+        .doc('current')
+        .get();
 
-      final data = profileDoc.data();
-      final bool onboardingCompleted =
-          (data?['name']?.toString().trim().isNotEmpty ?? false) &&
-              (data?['goal']?.toString().trim().isNotEmpty ?? false);
+    final data = profileDoc.data();
+    final bool onboardingCompleted =
+        (data?['name']?.toString().trim().isNotEmpty ?? false) &&
+            (data?['goal']?.toString().trim().isNotEmpty ?? false);
 
-      if (!mounted) return;
+    if (!mounted || _auth.currentUser?.uid != user.uid) return;
 
-      if (onboardingCompleted) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => const RootScreen()),
-        );
-      } else {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => const WelcomePage()),
-        );
-      }
-    } catch (e) {
+    if (onboardingCompleted) {
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (_) => const RootScreen()),
       );
+    } else {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const WelcomePage()),
+      );
     }
   }
-
 
   Future<void> _createInitialUserData({
     required String uid,
@@ -241,55 +257,35 @@ class _LoginPageState extends State<LoginPage> {
     final userDoc = _firestore.collection('users').doc(uid);
     final profileDoc = userDoc.collection('user_profile').doc('current');
 
-    final profileSnapshot = await profileDoc.get();
+    await _firestore.runTransaction((transaction) async {
+      final snapshot = await transaction.get(profileDoc);
+      final data = snapshot.data() ?? <String, dynamic>{};
+      final now = FieldValue.serverTimestamp();
 
-    // 이미 프로필이 존재하고 데이터가 채워져 있다면 유지
-    if (profileSnapshot.exists) {
-      final data = profileSnapshot.data();
-      if (data?['name'] != null && data?['goal'] != null) {
-        return;
-      }
-    }
+      final defaults = <String, dynamic>{
+        'name': name,
+        'mbti': '',
+        'home_address': '',
+        'home_lat': 0.0,
+        'home_lng': 0.0,
+        'goal': '',
+        'gender': '',
+        'point': 0,
+        'email': email,
+        'provider': provider,
+        'created_at': now,
+      };
 
-    final now = FieldValue.serverTimestamp();
+      final updates = <String, dynamic>{
+        for (final entry in defaults.entries)
+          if (!data.containsKey(entry.key)) entry.key: entry.value,
+      };
 
-    // DB 설계에 정의된 user_profile 필드만 생성 및 초기화
-    await profileDoc.set({
-      'name': name,
-      'mbti': '',
-      'home_address': '',
-      'home_lat': 0.0,
-      'home_lng': 0.0,
-      'goal': '',
-      'gender': '',
-      'point': 0,
-      'email': email,
-      'provider': provider,
-      'created_at': now,
-      'updated_at': now,
-    }, SetOptions(merge: true));
+      if (updates.isEmpty) return;
+      updates['updated_at'] = now;
+      transaction.set(profileDoc, updates, SetOptions(merge: true));
+    });
   }
-
-  // =========================
-  // 홈 이동
-  // =========================
-
-  void _goHome() {
-
-    if (!mounted) return;
-
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (_) =>
-        const RootScreen(),
-      ),
-    );
-  }
-
-  // =========================
-  // 스낵바
-  // =========================
 
   void _showError(String msg) {
     if (!mounted) return;
@@ -307,10 +303,6 @@ class _LoginPageState extends State<LoginPage> {
       SnackBar(content: Text(msg)),
     );
   }
-
-  // =========================
-  // UI
-  // =========================
 
   @override
   Widget build(BuildContext context) {
@@ -361,11 +353,14 @@ class _LoginPageState extends State<LoginPage> {
                 _mainButton(
                   isLoginPage ? "로그인" : "회원가입 완료",
                   currentThemeColor,
-                  isLoginPage ? _handleLogin : _handleSignUp,
+                      () => _runAuthAction(
+                    isLoginPage ? _handleLogin : _handleSignUp,
+                  ),
                 ),
                 const SizedBox(height: 15),
                 TextButton(
                   onPressed: () {
+                    if (_authBusy) return;
                     setState(() {
                       isLoginPage = !isLoginPage;
                     });
@@ -388,7 +383,7 @@ class _LoginPageState extends State<LoginPage> {
                   children: [
                     _socialGoogleButton(
                       "assets/google_logo2.png",
-                      _signInWithGoogle,
+                          () => _runAuthAction(_signInWithGoogle),
                     ),
                   ],
                 ),
@@ -400,10 +395,6 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
   }
-
-  // =========================
-  // 텍스트필드
-  // =========================
 
   Widget _buildTextField(
       String hint,
@@ -444,11 +435,6 @@ class _LoginPageState extends State<LoginPage> {
     );
   }
 
-
-  // =========================
-  // 메인 버튼
-  // =========================
-
   Widget _mainButton(
       String text,
       Color color,
@@ -477,9 +463,6 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
   }
-  // =========================
-  // 구글 버튼
-  // =========================
 
   Widget _socialGoogleButton(
       String imgPath,
@@ -502,10 +485,6 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
   }
-
-  // =========================
-  // 구분선
-  // =========================
 
   Widget _divider() {
     return Row(

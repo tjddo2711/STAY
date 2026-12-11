@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -18,21 +20,15 @@ class PointPage extends StatefulWidget {
 }
 
 class _PointPageState extends State<PointPage> {
-  // ============================================================
-  // AD
-  // ============================================================
 
   RewardedAd? _rewardedAd;
 
   bool _isLoadingAd = true;
+  bool _adLoadInProgress = false;
   bool _isRewardProcessing = false;
 
   final int rewardPoint = 100;
   final int dailyLimit = 10;
-
-  // ============================================================
-  // INIT / DISPOSE
-  // ============================================================
 
   @override
   void initState() {
@@ -46,229 +42,172 @@ class _PointPageState extends State<PointPage> {
     super.dispose();
   }
 
-  // ============================================================
-  // LOAD REWARDED AD
-  // ============================================================
+  Future<void> _loadRewardedAd() async {
+    if (!mounted || _adLoadInProgress || _rewardedAd != null) return;
 
-  void _loadRewardedAd() {
-    if (!mounted) return;
-
-    setState(() {
-      _isLoadingAd = true;
-    });
-
-    RewardedAd.load(
-      adUnitId: 'ca-app-pub-3940256099942544/5224354917',
-      request: const AdRequest(),
-      rewardedAdLoadCallback: RewardedAdLoadCallback(
-        onAdLoaded: (ad) {
-          _rewardedAd = ad;
-
-          ad.fullScreenContentCallback =
-              FullScreenContentCallback(
-                onAdDismissedFullScreenContent: (ad) {
-                  ad.dispose();
-
-                  _rewardedAd = null;
-
-                  if (mounted) {
-                    _loadRewardedAd();
-                  }
-                },
-                onAdFailedToShowFullScreenContent:
-                    (ad, error) {
-                  ad.dispose();
-
-                  _rewardedAd = null;
-
-                  if (mounted) {
-                    _loadRewardedAd();
-                  }
-                },
-              );
-
-          if (mounted) {
-            setState(() {
-              _isLoadingAd = false;
-            });
-          }
-        },
-        onAdFailedToLoad: (error) {
-          _rewardedAd = null;
-
-          debugPrint(
-            'RewardedAd 로드 실패: $error',
-          );
-
-          if (mounted) {
-            setState(() {
-              _isLoadingAd = false;
-            });
-          }
-        },
-      ),
-    );
-  }
-
-  // ============================================================
-  // TODAY AD COUNT
-  // ============================================================
-
-  Future<int> _getTodayAdCount() async {
-    final user =
-        FirebaseAuth.instance.currentUser;
-
-    if (user == null) return 0;
+    _adLoadInProgress = true;
+    setState(() => _isLoadingAd = true);
 
     try {
-      final userRef = FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid);
+      await RewardedAd.load(
+        adUnitId: 'ca-app-pub-3940256099942544/5224354917',
+        request: const AdRequest(),
+        rewardedAdLoadCallback: RewardedAdLoadCallback(
+          onAdLoaded: (ad) {
+            _adLoadInProgress = false;
 
-      final doc = await userRef.get();
+            if (!mounted) {
+              ad.dispose();
+              return;
+            }
 
-      final data = doc.data() ?? {};
-
-      final profile =
-      data['user_profile'] is Map
-          ? Map<String, dynamic>.from(
-        data['user_profile'],
-      )
-          : <String, dynamic>{};
-
-      final String today =
-      DateFormat('yyyy-MM-dd')
-          .format(DateTime.now());
-
-      final String resetDate =
-          profile['reward_ad_reset_date']
-              ?.toString() ??
-              '';
-
-      int count = 0;
-
-      final rawCount =
-      profile['daily_reward_ad_count'];
-
-      if (rawCount is num) {
-        count = rawCount.toInt();
-      } else if (rawCount is String) {
-        count = int.tryParse(rawCount) ?? 0;
-      }
-
-      // 날짜가 바뀌면 자동 초기화
-      if (resetDate != today) {
-        await userRef.set(
-          {
-            'user_profile': {
-              'daily_reward_ad_count': 0,
-              'reward_ad_reset_date': today,
-            },
+            setState(() {
+              _rewardedAd = ad;
+              _isLoadingAd = false;
+            });
           },
-          SetOptions(merge: true),
-        );
+          onAdFailedToLoad: (error) {
+            _adLoadInProgress = false;
+            debugPrint('RewardedAd 로드 실패: $error');
 
-        return 0;
-      }
-
-      return count.clamp(0, dailyLimit);
-    } catch (e) {
-      debugPrint(
-        '광고 횟수 확인 실패: $e',
+            if (mounted) {
+              setState(() => _isLoadingAd = false);
+            }
+          },
+        ),
       );
+    } catch (e) {
+      _adLoadInProgress = false;
+      debugPrint('광고 로드 오류: $e');
 
-      return 0;
+      if (mounted) {
+        setState(() => _isLoadingAd = false);
+      }
     }
   }
 
-  // ============================================================
-  // SHOW REWARDED AD
-  // ============================================================
+  int _readInt(dynamic value) {
+    return value is num ? value.toInt() : int.tryParse('$value') ?? 0;
+  }
+
+  Future<int> _getTodayAdCount(String uid) async {
+    final doc = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .get(const GetOptions(source: Source.server));
+
+    final raw = doc.data()?['user_profile'];
+    final profile = raw is Map ? raw : <String, dynamic>{};
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    if (profile['reward_ad_reset_date'] != today) return 0;
+
+    return _readInt(profile['daily_reward_ad_count'])
+        .clamp(0, dailyLimit)
+        .toInt();
+  }
+
+  Future<bool> _saveAdReward(String uid) async {
+    try {
+      if (FirebaseAuth.instance.currentUser?.uid != uid) return false;
+      await _grantReward(uid);
+      return true;
+    } catch (e) {
+      debugPrint('포인트 지급 실패: $e');
+      return false;
+    }
+  }
 
   Future<void> _showRewardAd() async {
-    final user =
-        FirebaseAuth.instance.currentUser;
+    if (!mounted || _isRewardProcessing) return;
+
+    final user = FirebaseAuth.instance.currentUser;
 
     if (user == null) {
       _showSnack('로그인이 필요합니다.');
       return;
     }
 
-    if (_isRewardProcessing) {
-      return;
-    }
+    setState(() => _isRewardProcessing = true);
 
-    final todayCount =
-    await _getTodayAdCount();
+    RewardedAd? activeAd;
+    Future<bool>? rewardFuture;
+    bool showFailed = false;
 
-    if (todayCount >= dailyLimit) {
-      _showSnack(
-        '오늘 광고 충전 횟수를 모두 사용했습니다.',
+    try {
+      final todayCount = await _getTodayAdCount(user.uid);
+
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
+
+      if (todayCount >= dailyLimit) {
+        _showSnack('오늘 광고 충전 횟수를 모두 사용했습니다.');
+        return;
+      }
+
+      final ad = _rewardedAd;
+
+      if (ad == null) {
+        _showSnack('광고를 준비하고 있습니다. 잠시 후 다시 시도해주세요.');
+        return;
+      }
+
+      activeAd = ad;
+      _rewardedAd = null;
+
+      final closed = Completer<void>();
+
+      ad.fullScreenContentCallback = FullScreenContentCallback<RewardedAd>(
+        onAdDismissedFullScreenContent: (_) {
+          if (!closed.isCompleted) closed.complete();
+        },
+        onAdFailedToShowFullScreenContent: (_, error) {
+          showFailed = true;
+          debugPrint('광고 재생 실패: $error');
+          if (!closed.isCompleted) closed.complete();
+        },
       );
-      return;
-    }
 
-    final ad = _rewardedAd;
-
-    if (ad == null) {
-      _showSnack(
-        '광고를 준비하고 있습니다. 잠시 후 다시 시도해주세요.',
+      await ad.show(
+        onUserEarnedReward: (_, reward) {
+          rewardFuture ??= _saveAdReward(user.uid);
+        },
       );
 
-      _loadRewardedAd();
+      await closed.future;
+    } catch (e) {
+      showFailed = true;
+      debugPrint('광고 실행 오류: $e');
+    } finally {
+      final pendingReward = rewardFuture;
 
-      return;
-    }
+      if (pendingReward != null) {
+        final saved = await pendingReward;
 
-    setState(() {
-      _isRewardProcessing = true;
-    });
-
-    _rewardedAd = null;
-
-    bool rewardEarned = false;
-
-    ad.show(
-      onUserEarnedReward:
-          (ad, reward) async {
-        if (rewardEarned) return;
-
-        rewardEarned = true;
-
-        try {
-          await _grantReward(
-            user.uid,
-          );
-
-          if (mounted) {
-            _showSnack(
-              '+$rewardPoint P가 지급되었습니다.',
-            );
-          }
-        } catch (e) {
-          debugPrint(
-            '포인트 지급 실패: $e',
-          );
-
-          if (mounted) {
-            _showSnack(
-              '포인트 지급에 실패했습니다.',
-            );
-          }
+        if (mounted && FirebaseAuth.instance.currentUser?.uid == user.uid) {
+          _showSnack(saved
+              ? '+$rewardPoint P가 지급되었습니다.'
+              : '포인트 지급에 실패했습니다.');
         }
-      },
-    );
+      } else if (showFailed && mounted) {
+        _showSnack('광고를 실행하지 못했습니다. 잠시 후 다시 시도해주세요.');
+      }
 
-    if (mounted) {
-      setState(() {
-        _isRewardProcessing = false;
-      });
+      if (activeAd != null) {
+        try {
+          await activeAd.dispose();
+        } catch (e) {
+          debugPrint('광고 해제 오류: $e');
+        }
+      }
+
+      if (mounted) {
+        setState(() => _isRewardProcessing = false);
+        if (_rewardedAd == null) unawaited(_loadRewardedAd());
+      }
     }
   }
-
-  // ============================================================
-  // GRANT REWARD
-  // ============================================================
 
   Future<void> _grantReward(
       String uid,
@@ -361,6 +300,8 @@ class _PointPageState extends State<PointPage> {
           resetDate = today;
         }
 
+        currentCount = currentCount.clamp(0, dailyLimit).toInt();
+
         if (currentCount >= dailyLimit) {
           throw Exception(
             'DAILY_LIMIT_REACHED',
@@ -396,10 +337,6 @@ class _PointPageState extends State<PointPage> {
     );
   }
 
-  // ============================================================
-  // COMPLETE STUDY SESSION
-  // ============================================================
-
   Future<void> completeStudySession({
     required String sessionId,
     required String scheduleId,
@@ -409,7 +346,7 @@ class _PointPageState extends State<PointPage> {
     final user =
         FirebaseAuth.instance.currentUser;
 
-    if (user == null) return;
+    if (user == null || studyMinutes < 0) return;
 
     final uid = user.uid;
 
@@ -435,6 +372,15 @@ class _PointPageState extends State<PointPage> {
 
     await firestore.runTransaction(
           (transaction) async {
+        final sessionSnapshot = await transaction.get(sessionRef);
+        final sessionData = sessionSnapshot.data();
+
+        if (sessionData == null ||
+            sessionData['is_success'] == true ||
+            sessionData['is_failed'] == true) {
+          return;
+        }
+
         final profileSnapshot =
         await transaction.get(
           profileRef,
@@ -493,10 +439,6 @@ class _PointPageState extends State<PointPage> {
       },
     );
   }
-
-  // ============================================================
-  // POINT CARD
-  // ============================================================
 
   Widget _buildPointCard() {
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -593,9 +535,6 @@ class _PointPageState extends State<PointPage> {
       ),
     );
   }
-  // ============================================================
-  // BUILD
-  // ============================================================
 
   @override
   Widget build(BuildContext context) {

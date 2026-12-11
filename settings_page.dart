@@ -6,13 +6,12 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import 'login_page.dart';
-import 'main.dart'; // pointColor와 RootScreen 등을 참조하기 위함
+import 'main.dart' show themeModeNotifier;
 import 'package:shared_preferences/shared_preferences.dart';
-// 로컬 알림 플러그인 전역 인스턴스
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
 
 class SettingsPage extends StatefulWidget {
-  final ValueChanged<bool>? onDarkModeChanged; // 다크모드 외부 연동을 위한 콜백
+  final ValueChanged<bool>? onDarkModeChanged;
   const SettingsPage({super.key, this.onDarkModeChanged});
 
   @override
@@ -22,24 +21,25 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
-  // 실제 기능을 위한 상태 변수들
   bool _isNotificationOn = true;
   bool _isDarkMode = false;
+  bool _themeBusy = false;
+  bool _notificationBusy = false;
+  late final Future<void> _notificationReady;
+  bool _accountBusy = false;
 
-  final Color pointColor = const Color(0xFF6FD0F1); // 메인 하늘색
-  final Color subBlue = const Color(0xFF3A86FF);    // 진한 블루
+  final Color pointColor = const Color(0xFF6FD0F1);
+  final Color subBlue = const Color(0xFF3A86FF);
 
   @override
   void initState() {
     super.initState();
 
-    // 현재 전역 테마 상태를 설정창에 반영
     _isDarkMode = themeModeNotifier.value == ThemeMode.dark;
 
-    // 다른 화면에서 테마가 변경되어도 설정창 상태 동기화
     themeModeNotifier.addListener(_onThemeChanged);
 
-    _initNotifications();
+    _notificationReady = _initNotifications();
   }
 
   @override
@@ -49,8 +49,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _changeDarkMode(bool value) async {
+    if (_themeBusy || !mounted) return;
+    _themeBusy = true;
     try {
-      // 1. 테마 설정을 먼저 저장
       final prefs = await SharedPreferences.getInstance();
 
       final bool saved = await prefs.setBool(
@@ -59,29 +60,21 @@ class _SettingsPageState extends State<SettingsPage> {
       );
 
       if (!saved) {
-        debugPrint('❌ 다크모드 설정 저장 실패');
-        return;
+        throw StateError('다크모드 설정 저장 실패');
       }
 
-      // 2. 저장된 값 다시 확인
-      final bool? checkValue = prefs.getBool('isDarkMode');
-
-      debugPrint('다크모드 저장 결과: $checkValue');
-
-      // 3. 전역 테마 변경
       themeModeNotifier.value = value
           ? ThemeMode.dark
           : ThemeMode.light;
 
-      // 4. 화면 상태 갱신
       if (!mounted) return;
 
       setState(() {
         _isDarkMode = value;
       });
 
-      // 5. 기존 콜백 유지
       widget.onDarkModeChanged?.call(value);
+      if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -92,10 +85,19 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       );
     } catch (e, stackTrace) {
-      debugPrint('❌ 다크모드 저장 오류: $e');
+      debugPrint('다크모드 저장 오류: $e');
       debugPrint('$stackTrace');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('다크모드 설정을 저장하지 못했습니다.')),
+        );
+      }
+    } finally {
+      _themeBusy = false;
     }
-  }  void _onThemeChanged() {
+  }
+
+  void _onThemeChanged() {
     if (!mounted) return;
 
     setState(() {
@@ -103,8 +105,16 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
-  // 알림 초기화 설정
   Future<void> _initNotifications() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() => _isNotificationOn = prefs.getBool('isNotificationOn') ?? true);
+      }
+    } catch (e) {
+      debugPrint('알림 설정 조회 오류: $e');
+    }
+
     tz.initializeTimeZones();
 
     const AndroidInitializationSettings initializationSettingsAndroid =
@@ -112,9 +122,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
     const DarwinInitializationSettings initializationSettingsIOS =
     DarwinInitializationSettings(
-      requestAlertPermission: true,
-      requestBadgePermission: true,
-      requestSoundPermission: true,
+      requestAlertPermission: false,
+      requestBadgePermission: false,
+      requestSoundPermission: false,
     );
 
     const InitializationSettings initializationSettings = InitializationSettings(
@@ -122,7 +132,11 @@ class _SettingsPageState extends State<SettingsPage> {
       iOS: initializationSettingsIOS,
     );
 
-    await flutterLocalNotificationsPlugin.initialize(initializationSettings);
+    try {
+      await flutterLocalNotificationsPlugin.initialize(initializationSettings);
+    } catch (e) {
+      debugPrint('알림 초기화 오류: $e');
+    }
   }
 
   @override
@@ -195,17 +209,9 @@ class _SettingsPageState extends State<SettingsPage> {
               Icons.notifications_none_rounded,
               "알림",
               _isNotificationOn,
-                  (val) {
-                setState(() {
-                  _isNotificationOn = val;
-                });
-
-                _handleNotificationSetting(val);
-              },
+              _handleNotificationSetting,
             ),
 
-            // ⭐ 기존 익명 함수 제거
-            // ⭐ 전역 다크모드 변경 함수 연결
             _buildSwitchTile(
               Icons.dark_mode_outlined,
               "다크 모드",
@@ -254,9 +260,9 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  // --- 프로필 카드 ---
   Widget _buildProfileCard(User user) {
     return StreamBuilder<DocumentSnapshot>(
+      key: ValueKey(user.uid),
       stream: FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
@@ -264,11 +270,15 @@ class _SettingsPageState extends State<SettingsPage> {
           .doc('current')
           .snapshots(),
       builder: (context, snapshot) {
-        String displayName = user.email ?? "사용자";
+        String displayName = user.displayName ?? user.email ?? "사용자";
         if (snapshot.hasData && snapshot.data!.exists) {
           final data = snapshot.data!.data() as Map<String, dynamic>?;
-          if (data != null && data['이름'] != null && data['이름'].toString().isNotEmpty) {
-            displayName = data['이름'];
+          final name = data?['name']?.toString().trim() ?? '';
+          final legacyName = data?['이름']?.toString().trim() ?? '';
+          if (name.isNotEmpty) {
+            displayName = name;
+          } else if (legacyName.isNotEmpty) {
+            displayName = legacyName;
           }
         }
 
@@ -393,10 +403,8 @@ class _SettingsPageState extends State<SettingsPage> {
       trailing: CupertinoSwitch(
         value: value,
 
-        // ⭐ OFF 상태
         trackColor: Colors.grey.shade300,
 
-        // ⭐ ON 상태
         activeColor: pointColor,
 
         thumbColor: Colors.white,
@@ -406,9 +414,6 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  // --- 기능 메서드들 ---
-
-  // 이메일 로그인 사용자만 비밀번호 변경 가능하도록 체크
   Future<void> _handlePasswordChangeCheck(User? user) async {
     if (user == null) return;
 
@@ -459,7 +464,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _showChangePasswordDialog(user);
   }
 
-  // 비밀번호 변경 재설정 메일 발송
   Future<void> _showChangePasswordDialog(User user) async {
     bool? confirm = await showDialog(
       context: context,
@@ -478,9 +482,13 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
 
-    if (confirm == true) {
+    if (confirm == true && mounted && _auth.currentUser?.uid == user.uid) {
       try {
-        await _auth.sendPasswordResetEmail(email: user.email!);
+        final email = user.email;
+        if (email == null || email.isEmpty) {
+          throw StateError('계정 이메일을 확인할 수 없습니다.');
+        }
+        await _auth.sendPasswordResetEmail(email: email);
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('비밀번호 재설정 이메일이 발송되었습니다. 메일함을 확인해주세요.')),
@@ -494,101 +502,109 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  // 푸시 알림 설정 (30분 전 스케줄 알림 등록 로직 연동)
   Future<void> _handleNotificationSetting(bool isOn) async {
-    if (isOn) {
-      // 1. 알림 권한 요청 (Android 13+ 및 iOS)
-      final AndroidFlutterLocalNotificationsPlugin? androidImplementation =
-      flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin>();
-
-      await androidImplementation?.requestNotificationsPermission();
-      await androidImplementation?.requestExactAlarmsPermission();
-
-      await flutterLocalNotificationsPlugin
-          .resolvePlatformSpecificImplementation<
-          IOSFlutterLocalNotificationsPlugin>()
-          ?.requestPermissions(alert: true, badge: true, sound: true);
-
-      // 2. 현재 로그인된 유저의 Firestore 스케줄들을 불러와 30분 전 알림 예약
-      final user = _auth.currentUser;
-      if (user != null) {
-        try {
+    if (!mounted || _notificationBusy) return;
+    _notificationBusy = true;
+    bool previous = _isNotificationOn;
+    try {
+      await _notificationReady;
+      if (!mounted) return;
+      previous = _isNotificationOn;
+      final prefs = await SharedPreferences.getInstance();
+      if (isOn) {
+        final android = flutterLocalNotificationsPlugin
+            .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+        final androidGranted = await android?.requestNotificationsPermission();
+        final iosGranted = await flutterLocalNotificationsPlugin
+            .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
+            ?.requestPermissions(alert: true, badge: true, sound: true);
+        if (androidGranted == false || iosGranted == false) {
+          throw StateError('알림 권한을 허용해주세요.');
+        }
+        final exactGranted = await android?.requestExactAlarmsPermission();
+        final user = _auth.currentUser;
+        if (user != null) {
           final querySnapshot = await FirebaseFirestore.instance
               .collection('users')
               .doc(user.uid)
               .collection('schedules')
               .get();
 
-          for (var doc in querySnapshot.docs) {
+          for (final doc in querySnapshot.docs) {
+            if (_auth.currentUser?.uid != user.uid) {
+              throw StateError('로그인 정보가 변경되었습니다.');
+            }
             final data = doc.data();
-            final status = data['status']?.toString() ?? '';
-
-            // 완료, 취소, 삭제된 일정은 제외
-            if (status == 'completed' || status == 'cancelled' || status == 'deleted') {
+            final status = data['status']?.toString().trim().toLowerCase() ?? '';
+            if (['completed', 'cancelled', 'deleted', 'failed', 'used', 'timer_started', 'success'].contains(status) ||
+                data['is_all_day'] == true || data['all_day'] == true ||
+                data['allDay'] == true || data['isAllDay'] == true) {
               continue;
             }
-
-            final dynamic startValue = data['start_time'] ?? data['start_datetime'] ?? data['startTime'];
-            final String dateStr = data['date_str']?.toString() ?? data['dateStr']?.toString() ?? '';
-
-            DateTime? startTime = _parseScheduleTime(startValue, dateStr: dateStr);
+            final startValue = data['start_datetime'] ?? data['start_time'] ?? data['startTime'];
+            final dateStr = data['date_str']?.toString() ?? data['dateStr']?.toString() ?? '';
+            final startTime = _parseScheduleTime(startValue, dateStr: dateStr);
             if (startTime == null) continue;
+            final notificationTime = startTime.subtract(const Duration(minutes: 30));
+            if (!notificationTime.isAfter(DateTime.now())) continue;
 
-            // ★ 시작 시간 30분 전 계산
-            final DateTime notificationTime = startTime.subtract(const Duration(minutes: 30));
-
-            // 이미 지난 시간이라면 예약하지 않음
-            if (notificationTime.isBefore(DateTime.now())) continue;
-
-            final tz.TZDateTime scheduledDate = tz.TZDateTime.from(notificationTime, tz.local);
-            final int notificationId = doc.id.hashCode.abs() % 2147483647;
-            final String title = data['title']?.toString() ?? '예정된 일정';
-
-            const AndroidNotificationDetails androidPlatformChannelSpecifics =
-            AndroidNotificationDetails(
-              'schedule_channel',
-              '일정 알림',
-              channelDescription: '스케줄 시작 30분 전 알림을 제공합니다.',
-              importance: Importance.max,
-              priority: Priority.high,
+            final scheduledDate = tz.TZDateTime.from(notificationTime, tz.local);
+            final notificationId = doc.id.hashCode.abs() % 2147483647;
+            final title = data['title']?.toString() ?? '예정된 일정';
+            const details = NotificationDetails(
+              android: AndroidNotificationDetails(
+                'schedule_channel',
+                '일정 알림',
+                channelDescription: '스케줄 시작 30분 전 알림을 제공합니다.',
+                importance: Importance.max,
+                priority: Priority.high,
+              ),
+              iOS: DarwinNotificationDetails(
+                presentAlert: true,
+                presentBadge: true,
+                presentSound: true,
+              ),
             );
-
-            const NotificationDetails platformChannelSpecifics =
-            NotificationDetails(android: androidPlatformChannelSpecifics);
-
             await flutterLocalNotificationsPlugin.zonedSchedule(
               notificationId,
               '⏰ 30분 후 일정 시작',
-              '\'$title\' 일정이 30분 뒤에 시작됩니다!',
+              "'$title' 일정이 30분 뒤에 시작됩니다!",
               scheduledDate,
-              platformChannelSpecifics,
-              androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+              details,
+              androidScheduleMode: exactGranted == false
+                  ? AndroidScheduleMode.inexactAllowWhileIdle
+                  : AndroidScheduleMode.exactAllowWhileIdle,
               uiLocalNotificationDateInterpretation:
               UILocalNotificationDateInterpretation.absoluteTime,
+              payload: doc.id,
             );
           }
-        } catch (e) {
-          debugPrint("알림 예약 중 오류 발생: $e");
         }
+      } else {
+        await flutterLocalNotificationsPlugin.cancelAll();
       }
-
+      if (!await prefs.setBool('isNotificationOn', isOn)) {
+        throw StateError('알림 설정 저장 실패');
+      }
       if (!mounted) return;
+      setState(() => _isNotificationOn = isOn);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('메인 일정 기준 30분 전 알림이 설정되었습니다.')),
+        SnackBar(content: Text(isOn
+            ? '메인 일정 기준 30분 전 알림이 설정되었습니다.'
+            : '푸시 알림이 꺼졌고 예약된 알림이 취소되었습니다.')),
       );
-    } else {
-      // 알림이 꺼지면 모든 예약된 알림 취소
-      await flutterLocalNotificationsPlugin.cancelAll();
-
+    } catch (e) {
+      debugPrint('알림 설정 오류: $e');
       if (!mounted) return;
+      setState(() => _isNotificationOn = previous);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('푸시 알림이 꺼졌고 예약된 알림이 취소되었습니다.')),
+        SnackBar(content: Text('알림 설정 실패: $e')),
       );
+    } finally {
+      _notificationBusy = false;
     }
   }
 
-  // 스케줄 시간 파싱 헬퍼 메서드
   DateTime? _parseScheduleTime(dynamic value, {required String dateStr}) {
     if (value is Timestamp) return value.toDate();
     if (value is DateTime) return value;
@@ -601,6 +617,7 @@ class _SettingsPageState extends State<SettingsPage> {
           final parts = value.split(':');
           final hour = int.parse(parts[0]);
           final minute = int.parse(parts[1]);
+          if (parts.length != 2 || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
           return DateTime(
             int.parse(dateStr.substring(0, 4)),
             int.parse(dateStr.substring(5, 7)),
@@ -615,7 +632,8 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _handleErrorReport() async {
-    final reportController = TextEditingController();
+    String reportText = '';
+    bool sending = false;
 
     await showDialog(
       context: context,
@@ -630,7 +648,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 style: TextStyle(fontSize: 13, color: _isDarkMode ? Colors.white70 : Colors.grey.shade600)),
             const SizedBox(height: 15),
             TextField(
-              controller: reportController,
+              onChanged: (value) => reportText = value,
               maxLines: 4,
               style: TextStyle(color: _isDarkMode ? Colors.white : Colors.black),
               decoration: InputDecoration(
@@ -650,14 +668,15 @@ class _SettingsPageState extends State<SettingsPage> {
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: pointColor, foregroundColor: Colors.white),
             onPressed: () async {
-              final content = reportController.text.trim();
+              if (sending || !mounted) return;
+              final content = reportText.trim();
               if (content.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("내용을 입력해주세요.")));
                 return;
               }
 
+              sending = true;
               try {
-                // vlxk12@naver.com으로 수신될 수 있도록 Firestore에 제보 데이터 저장 (관리자 백엔드에서 vlxk12@naver.com 연동용)
                 final user = _auth.currentUser;
                 await FirebaseFirestore.instance.collection('error_reports').add({
                   'target_email': 'vlxk12@naver.com',
@@ -668,15 +687,19 @@ class _SettingsPageState extends State<SettingsPage> {
                 });
 
                 if (!mounted) return;
-                Navigator.pop(context);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('오류 제보가 vlxk12@naver.com 관리자에게 전송되었습니다!')),
+                if (context.mounted && ModalRoute.of(context)?.isCurrent == true) {
+                  Navigator.pop(context);
+                }
+                ScaffoldMessenger.of(this.context).showSnackBar(
+                  const SnackBar(content: Text('오류 제보가 저장되었습니다.')),
                 );
               } catch (e) {
                 if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
+                ScaffoldMessenger.of(this.context).showSnackBar(
                   SnackBar(content: Text('전송 실패: $e')),
                 );
+              } finally {
+                sending = false;
               }
             },
             child: const Text("보내기"),
@@ -686,59 +709,86 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  // 로그아웃 기능
   Future<void> _handleSignOut() async {
-    bool? confirm = await showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: _isDarkMode ? const Color(0xFF1E1E1E) : Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-        title: Text("로그아웃", style: TextStyle(fontWeight: FontWeight.bold, color: _isDarkMode ? Colors.white : Colors.black)),
-        content: Text("정말 로그아웃 하시겠습니까?", style: TextStyle(color: _isDarkMode ? Colors.white70 : Colors.black87)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("취소", style: TextStyle(color: Colors.grey))),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text("로그아웃", style: TextStyle(color: subBlue))),
-        ],
-      ),
-    );
-
-    if (confirm == true) {
-      await _auth.signOut();
-      if (!mounted) return;
-      Navigator.of(context).pushAndRemoveUntil(
-          MaterialPageRoute(builder: (context) => const LoginPage()),
-              (route) => false
+    if (_accountBusy || !mounted) return;
+    _accountBusy = true;
+    try {
+      bool? confirm = await showDialog(
+        context: context,
+        builder: (context) => AlertDialog(
+          backgroundColor: _isDarkMode ? const Color(0xFF1E1E1E) : Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+          title: Text("로그아웃", style: TextStyle(fontWeight: FontWeight.bold, color: _isDarkMode ? Colors.white : Colors.black)),
+          content: Text("정말 로그아웃 하시겠습니까?", style: TextStyle(color: _isDarkMode ? Colors.white70 : Colors.black87)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("취소", style: TextStyle(color: Colors.grey))),
+            TextButton(onPressed: () => Navigator.pop(context, true), child: Text("로그아웃", style: TextStyle(color: subBlue))),
+          ],
+        ),
       );
+
+      if (confirm == true && mounted) {
+        await flutterLocalNotificationsPlugin.cancelAll().catchError((Object e) {
+          debugPrint('로그아웃 알림 취소 오류: $e');
+        });
+        await _auth.signOut();
+        if (!mounted) return;
+        Navigator.of(context).pushAndRemoveUntil(
+            MaterialPageRoute(builder: (context) => const LoginPage()),
+                (route) => false
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('로그아웃 실패: $e')),
+        );
+      }
+    } finally {
+      _accountBusy = false;
     }
   }
 
-  // 회원 탈퇴 기능
   Future<void> _handleDeleteAccount() async {
-    bool? confirm = await showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: _isDarkMode ? const Color(0xFF1E1E1E) : Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-        title: const Text("회원 탈퇴", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent)),
-        content: Text("탈퇴 시 모든 공부 데이터와 프로필이 영구 삭제됩니다. 정말 탈퇴하시겠습니까?", style: TextStyle(color: _isDarkMode ? Colors.white70 : Colors.black87)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("취소")),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text("탈퇴하기", style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm != true) return;
-
+    if (_accountBusy || !mounted) return;
+    final originalUid = _auth.currentUser?.uid;
+    if (originalUid == null) return;
+    _accountBusy = true;
     try {
+      bool? confirm = await showDialog(
+        context: context,
+        builder: (context) => AlertDialog(
+          backgroundColor: _isDarkMode ? const Color(0xFF1E1E1E) : Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+          title: const Text("회원 탈퇴", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent)),
+          content: Text("계정 탈퇴를 진행하시겠습니까? 저장된 학습 데이터의 완전한 삭제는 관리자에게 문의해주세요.", style: TextStyle(color: _isDarkMode ? Colors.white70 : Colors.black87)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("취소")),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text("탈퇴하기", style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      );
+
+      if (confirm != true || !mounted) return;
+
       final user = _auth.currentUser;
-      if (user == null) return;
+      if (user == null || user.uid != originalUid) return;
+      final lastSignIn = user.metadata.lastSignInTime;
+      if (lastSignIn == null || DateTime.now().difference(lastSignIn) >= const Duration(minutes: 5)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('보안을 위해 재로그인한 후 탈퇴해주세요.')),
+        );
+        return;
+      }
 
       await FirebaseFirestore.instance.collection('users').doc(user.uid).delete();
       await user.delete();
+      await flutterLocalNotificationsPlugin.cancelAll().catchError((Object e) {
+        debugPrint('탈퇴 알림 취소 오류: $e');
+      });
 
       if (!mounted) return;
 
@@ -755,7 +805,14 @@ class _SettingsPageState extends State<SettingsPage> {
         SnackBar(content: Text('탈퇴 실패: ${e.message}. 재로그인 후 다시 시도해주세요.')),
       );
     } catch (e) {
-      debugPrint("기타 오류: $e");
+      debugPrint("탈퇴 오류: $e");
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('탈퇴 처리 실패: $e')),
+        );
+      }
+    } finally {
+      _accountBusy = false;
     }
   }
 }

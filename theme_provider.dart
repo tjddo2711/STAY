@@ -2,8 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class ThemeProvider extends ChangeNotifier {
-
   bool _isDark = false;
+  bool _disposed = false;
+  int _revision = 0;
 
   bool get isDark => _isDark;
 
@@ -15,25 +16,55 @@ class ThemeProvider extends ChangeNotifier {
   }
 
   Future<void> loadTheme() async {
+    final revision = _revision;
 
-    final prefs = await SharedPreferences.getInstance();
+    try {
+      final prefs = await SharedPreferences.getInstance();
 
-    _isDark = prefs.getBool('dark_mode') ?? false;
+      final savedTheme =
+          prefs.getBool('isDarkMode') ??
+              prefs.getBool('dark_mode') ??
+              false;
 
-    notifyListeners();
+      if (_disposed || revision != _revision) return;
 
+      if (_isDark != savedTheme) {
+        _isDark = savedTheme;
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('테마 불러오기 실패: $e');
+    }
   }
 
   Future<void> setDarkMode(bool value) async {
+    if (_disposed) return;
 
-    _isDark = value;
+    final revision = ++_revision;
 
-    final prefs = await SharedPreferences.getInstance();
+    if (_isDark != value) {
+      _isDark = value;
+      notifyListeners();
+    }
 
-    await prefs.setBool('dark_mode', value);
+    try {
+      final prefs = await SharedPreferences.getInstance();
 
-    notifyListeners();
+      if (revision != _revision) return;
 
+      final saved = await prefs.setBool('isDarkMode', value);
+
+      if (!saved) {
+        debugPrint('테마 설정 저장 실패');
+      }
+    } catch (e) {
+      debugPrint('테마 설정 오류: $e');
+    }
   }
 
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 }

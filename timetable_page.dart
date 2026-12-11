@@ -14,7 +14,6 @@ const Color pointColor = Color(0xFF38BDF8);
 const Color bgGrey = Color(0xFFF4F6F8);
 const Color cardWhite = Colors.white;
 
-// Cloud Blue palette. Legacy saved colors are mapped for display only.
 const List<Color> kAppPaletteColors = [
   Color(0xFFDCEFFC), Color(0xFFB9E6FC), Color(0xFFD9E7FA),
   Color(0xFFC7F0EC), Color(0xFFE9F3FC),
@@ -37,7 +36,6 @@ class TimetablePage extends StatefulWidget {
 class _TimetablePageState extends State<TimetablePage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   int _dataVersion = 0;
-  final Map<String, int> _deviceEventColorCache = {};
   static const Color _mainStayColor = Color(0xFF38BDF8);
   static const double _hourHeight = 52.0;
   static const double _timeColumnWidth = 42.0;
@@ -48,8 +46,10 @@ class _TimetablePageState extends State<TimetablePage>
   int _calendarRequest = 0;
   Future<void> _calendarQueue = Future<void>.value();
   String? _calendarWarning;
+  String? _loadedCalendarWeekKey;
   final Map<String, Set<String>> _verifiedCalendarsByWeek = {};
   final Set<String> _startedOccurrences = {};
+  bool _isOpeningTimer = false;
 
   final FirebaseFirestore _firestore =
       FirebaseFirestore.instance;
@@ -83,10 +83,9 @@ class _TimetablePageState extends State<TimetablePage>
     );
   }
 
-  List<int> _selectedRepeatDays = []; // 1: 월, 2: 화, ..., 7: 일
-  DateTime? _repeatEndDate; // 반복 종료 날짜
+  List<int> _selectedRepeatDays = [];
+  DateTime? _repeatEndDate;
 
-  // 전역으로 통일된 kAppPaletteColors 사용
   final List<Color> _availableColors = kAppPaletteColors;
 
 
@@ -105,7 +104,7 @@ class _TimetablePageState extends State<TimetablePage>
 
     _calendarTimer = Timer.periodic(const Duration(minutes: 1), (timer) {
       if (mounted) {
-        setState(() {}); // 현재 시간 표시 갱신
+        setState(() {});
         _checkAndStartTimer();
       }
     });
@@ -133,16 +132,9 @@ class _TimetablePageState extends State<TimetablePage>
     }
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
 
-  }
-
-  /// 제목별로 실제 배정된 색상을 저장
   final Map<String, Color> _titleColorCache = {};
 
-  /// 일정 제목을 비교하기 위한 정규화
   String _normalizeEventTitle(String text) {
     return text
         .replaceAll(
@@ -407,25 +399,23 @@ class _TimetablePageState extends State<TimetablePage>
     if (value == null) return null;
 
     if (value is DateTime) {
-      return value;
+      return _normalizeEventTime(value);
     }
 
     if (value is Timestamp) {
-      return value.toDate();
+      return _normalizeEventTime(value.toDate());
     }
 
     final String raw = value.toString().trim();
 
     if (raw.isEmpty) return null;
 
-    // ISO 형식
     final DateTime? isoDateTime = DateTime.tryParse(raw);
 
     if (isoDateTime != null) {
-      return isoDateTime;
+      return _normalizeEventTime(isoDateTime);
     }
 
-    // HH:mm 또는 HH:mm:ss
     final RegExp timeRegex = RegExp(
       r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$',
     );
@@ -452,18 +442,47 @@ class _TimetablePageState extends State<TimetablePage>
       return null;
     }
 
-    return DateTime(
-      baseDate.year,
-      baseDate.month,
-      baseDate.day,
-      hour,
-      minute,
-      second,
-    );
+    if (hour > 24 || minute > 59 || second > 59 ||
+        (hour == 24 && (minute != 0 || second != 0))) return null;
+    return tz.TZDateTime(tz.local, baseDate.year, baseDate.month,
+        baseDate.day, hour, minute, second);
   }
 
+  DateTime _repairCalendarEnd(DateTime start, DateTime? end,
+      {required bool allDay, int? durationMinutes}) {
+    if (end != null && end.isAfter(start)) return end;
+    if (allDay) return start.add(const Duration(days: 1));
+    if (end != null && end.isBefore(start) &&
+        start.year == end.year && start.month == end.month &&
+        start.day == end.day) {
+      return end.add(const Duration(days: 1));
+    }
+    return start.add(Duration(minutes: math.max(1, durationMinutes ?? 1)));
+  }
 
-  void _checkAndStartTimer() {
+  DateTime? _readGridTime(Map<String, dynamic> data, String date,
+      {required bool end}) {
+    final keys = end
+        ? ['end_datetime', 'end_time', 'endtime', 'endTime']
+        : ['start_datetime', 'start_time', 'starttime', 'startTime'];
+    for (final key in keys) {
+      final parsed = _parseScheduleDateTimeForRoot(data[key], date);
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  int? _storedDuration(Map<String, dynamic> data) {
+    for (final key in ['duration_minutes', 'target_minutes',
+      'durationMinutes', 'targetMinutes']) {
+      final value = int.tryParse('${data[key] ?? ''}');
+      if (value != null && value > 0) return value;
+    }
+    return null;
+  }
+
+  Future<void> _checkAndStartTimer() async {
+    if (!mounted || _isOpeningTimer) return;
     final DateTime now = DateTime.now();
     final String todayStr = _dateStr(now);
 
@@ -489,7 +508,6 @@ class _TimetablePageState extends State<TimetablePage>
         continue;
       }
 
-      // 현재 시간의 "분"과 일치하는 일정만 실행
       final bool isSameMinute =
           startTime.year == now.year &&
               startTime.month == now.month &&
@@ -594,23 +612,30 @@ class _TimetablePageState extends State<TimetablePage>
       debugPrint('======================================');
 
       if (!_startedOccurrences.add(scheduleId)) continue;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => CameraTimerPage(
-            sessionId: scheduleId,
-            initialLat: latitude,
-            initialLng: longitude,
-            durationMinutes: duration,
-            startTime: startTime,
-            endTime: endTime,
-            title: title,
-            forceMode: true,
+      _isOpeningTimer = true;
+      try {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => CameraTimerPage(
+              sessionId: scheduleId,
+              initialLat: latitude,
+              initialLng: longitude,
+              durationMinutes: duration,
+              startTime: startTime,
+              endTime: endTime,
+              title: title,
+              forceMode: true,
+            ),
           ),
-        ),
-      );
+        );
+      } catch (e) {
+        _startedOccurrences.remove(scheduleId);
+        debugPrint('학습 화면 이동 실패: $e');
+      } finally {
+        _isOpeningTimer = false;
+      }
 
-      // 같은 분에 여러 번 실행되지 않도록 기존 동작 유지
       break;
     }
   }
@@ -750,9 +775,9 @@ class _TimetablePageState extends State<TimetablePage>
             final isAllDay = event.allDay == true;
             DateTime dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
             final start = isAllDay ? dateOnly(rawStart) : _normalizeEventTime(rawStart);
-            var end = rawEnd == null ? start.add(Duration(minutes: isAllDay ? 1440 : 1)) :
-            (isAllDay ? dateOnly(rawEnd) : _normalizeEventTime(rawEnd));
-            if (!end.isAfter(start)) end = start.add(Duration(minutes: isAllDay ? 1440 : 1));
+            final end = _repairCalendarEnd(start,
+                rawEnd == null ? null : (isAllDay ? dateOnly(rawEnd) : _normalizeEventTime(rawEnd)),
+                allDay: isAllDay);
             if (!start.isBefore(weekEnd) || !end.isAfter(weekStart)) continue;
             final eid = event.eventId?.toString() ?? '';
             final title = (event.title ?? '').trim();
@@ -780,12 +805,12 @@ class _TimetablePageState extends State<TimetablePage>
       if (!mounted || request != _calendarRequest) return;
       setState(() {
         _verifiedCalendarsByWeek[_dateStr(weekStart)] = verified;
+        _loadedCalendarWeekKey = _dateStr(weekStart);
         _deviceCalendarAllDay..clear()..addAll(allDay);
         _deviceCalendarTimed..clear()..addAll(timed);
         _calendarWarning = failures > 0 ? '일부 캘린더 조회 실패 ($failures개)' : null;
         _dataVersion++;
       });
-      // 화면 표시와 Firebase 저장을 분리한다. 조회 실패 시 기존 문서는 보존한다.
       final existing = await ref.get();
       final old = {for (final d in existing.docs) d.id: d.data()};
       var batch = _firestore.batch();
@@ -800,7 +825,6 @@ class _TimetablePageState extends State<TimetablePage>
         final data = Map<String, dynamic>.from(event)..remove('docId')..remove('start')..remove('end');
         final previous = old[id];
         if (previous == null) {
-          // 기존 단일 ID 문서의 사용자 지정 장소/설정은 같은 날짜에만 승계.
           for (final entry in old.entries) {
             final v = entry.value;
             if (v['is_calendar_sync'] == true && v['calendar_id'] == data['calendar_id'] &&
@@ -815,7 +839,6 @@ class _TimetablePageState extends State<TimetablePage>
         batch.set(ref.doc(id), data, SetOptions(merge: true));
         if (++count >= 400) await flush();
       }
-      // 이전 방식의 문서는 자동 삭제하지 않는다. 화면에서만 중복을 제거한다.
       await flush();
     } catch (e) {
       debugPrint('캘린더 동기화 실패: $e');
@@ -907,19 +930,7 @@ class _TimetablePageState extends State<TimetablePage>
                         style: TextStyle(color: dark ? Colors.white70 : const Color(0xFF8B9BAA), fontSize: 12)),
                   ],
                 )),
-                IconButton(tooltip: '이전 주', icon: const Icon(Icons.chevron_left_rounded),
-                    color: ink, onPressed: () => _moveCloudWeek(-1)),
-                TextButton(
-                  onPressed: _jumpCloudToday,
-                  style: TextButton.styleFrom(
-                    backgroundColor: dark ? const Color(0xFF283747) : const Color(0xFFEAF0F5),
-                    foregroundColor: ink,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                  child: const Text('오늘', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                ),
-                IconButton(tooltip: '다음 주', icon: const Icon(Icons.chevron_right_rounded),
-                    color: ink, onPressed: () => _moveCloudWeek(1)),
+
               ],
             ),
           ),
@@ -1077,19 +1088,23 @@ class _TimetablePageState extends State<TimetablePage>
           .snapshots(),
       builder: (context, snapshot) {
         final weekEnd = monday.add(const Duration(days: 7));
-        final live = [..._deviceCalendarTimed, ..._deviceCalendarAllDay];
+        final weekKey = _dateStr(monday);
+        final hasLiveWeek = _loadedCalendarWeekKey == weekKey;
+        final live = hasLiveWeek
+            ? [..._deviceCalendarTimed, ..._deviceCalendarAllDay]
+            : <Map<String, dynamic>>[];
         final db = <Map<String, dynamic>>[];
         for (final doc in snapshot.data?.docs ?? <QueryDocumentSnapshot>[]) {
           final raw = doc.data();
           if (raw is! Map<String, dynamic>) continue;
           final data = <String, dynamic>{...raw, 'docId': doc.id};
-          final date = data['dateStr']?.toString() ?? '';
-          final start = _parseScheduleDateTimeForRoot(data['start_datetime'] ?? data['starttime'], date);
+          final date = (data['dateStr'] ?? data['date_str'])?.toString() ?? '';
+          final start = _readGridTime(data, date, end: false);
           if (start == null) continue;
-          var end = _parseScheduleDateTimeForRoot(data['end_datetime'] ?? data['endtime'], date);
-          if (end == null || !end.isAfter(start)) {
-            end = start.add(Duration(minutes: math.max(1, int.tryParse('${data['target_minutes']}') ?? 60)));
-          }
+          final rawEnd = _readGridTime(data, date, end: true);
+          final end = _repairCalendarEnd(start, rawEnd,
+              allDay: data['is_all_day'] == true,
+              durationMinutes: _storedDuration(data) ?? 60);
           data['start'] = start; data['end'] = end;
           db.add(data);
         }
@@ -1105,7 +1120,8 @@ class _TimetablePageState extends State<TimetablePage>
           merged.add({... (exact.isNotEmpty ? exact.first : matches.isNotEmpty ? matches.first : <String, dynamic>{}), ...event});
         }
         merged.addAll(db.where((d) => !used.contains(d['docId'].toString()) &&
-            !(d['is_calendar_sync'] == true && (_verifiedCalendarsByWeek[_dateStr(monday)]?.contains(d['calendar_id']?.toString()) ?? false) && _dateStr(_currentBaseMonday) == _dateStr(monday))));
+            !(d['is_calendar_sync'] == true && hasLiveWeek &&
+                (_verifiedCalendarsByWeek[weekKey]?.contains(d['calendar_id']?.toString()) ?? false))));
         final allDay = <Map<String, dynamic>>[];
         final mergedSchedules = <Map<String, dynamic>>[];
         for (final data in merged) {
@@ -1114,15 +1130,21 @@ class _TimetablePageState extends State<TimetablePage>
           if (!start.isBefore(weekEnd) || !end.isAfter(monday)) continue;
           if (data['is_all_day'] == true) { allDay.add(data); continue; }
           for (var i = 0; i < 7; i++) {
-            final day = monday.add(Duration(days: i));
-            final next = day.add(const Duration(days: 1));
+            final gridDay = monday.add(Duration(days: i));
+            final day = tz.TZDateTime(tz.local, gridDay.year, gridDay.month, gridDay.day);
+            final next = tz.TZDateTime(tz.local, day.year, day.month, day.day + 1);
             final a = start.isBefore(day) ? day : start;
             final b = end.isAfter(next) ? next : end;
             if (!b.isAfter(a)) continue;
-            mergedSchedules.add({...data, 'dateStr': _dateStr(day),
-              'starttime': DateFormat('HH:mm').format(a),
-              'endtime': b == next ? '24:00' : DateFormat('HH:mm').format(b),
-              'duration_minutes': math.max(1, b.difference(a).inMinutes),
+            final startMinute = a.difference(day).inMinutes.clamp(0, 1439).toInt();
+            final endMinute = ((b.difference(day).inMilliseconds + 59999) ~/ 60000)
+                .clamp(startMinute + 1, 1440).toInt();
+            mergedSchedules.add({...data,
+              '_displayDateStr': _dateStr(gridDay),
+              '_displayStartTime': DateFormat('HH:mm').format(a),
+              '_displayEndTime': b.isAtSameMomentAs(next) ? '24:00' : DateFormat('HH:mm').format(b),
+              'layoutStart': startMinute,
+              'layoutEnd': endMinute,
               'ui_color': _toColorInt(data['ui_color'], data['title']?.toString()),
             });
           }
@@ -1144,7 +1166,7 @@ class _TimetablePageState extends State<TimetablePage>
                     _dateStr(monday.add(Duration(days: i)));
 
                     final dayDocs = mergedSchedules
-                        .where((d) => d['dateStr'] == targetDate)
+                        .where((d) => d['_displayDateStr'] == targetDate)
                         .toList();
 
                     return Expanded(
@@ -1162,16 +1184,23 @@ class _TimetablePageState extends State<TimetablePage>
       },
     );
   }
-  // Allocate lanes independently for each connected overlap group.
   List<Map<String, dynamic>> _layoutDayEvents(List<Map<String, dynamic>> events) {
     int minute(dynamic value) {
       final parts = value.toString().split(':');
       return (int.tryParse(parts.first) ?? 0) * 60 +
           (parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0);
     }
-    final sorted = events.map((e) => <String, dynamic>{...e,
-      'layoutStart': minute(e['starttime']),
-      'layoutEnd': math.max(minute(e['starttime']) + 1, minute(e['endtime'])),
+    final sorted = events.map((e) {
+      final start = (e['layoutStart'] as int? ?? minute(e['starttime']))
+          .clamp(0, 1439).toInt();
+      final end = (e['layoutEnd'] as int? ?? minute(e['endtime']))
+          .clamp(start + 1, 1440).toInt();
+      final minMinutes = (20 / _hourHeight * 60).ceil();
+      final visualStart = math.min(start, 1440 - minMinutes);
+      final visualEnd = math.min(1440, math.max(end, visualStart + minMinutes));
+      return <String, dynamic>{...e,
+        'layoutStart': visualStart, 'layoutEnd': visualEnd,
+      };
     }).toList()..sort((a,b) => (a['layoutStart'] as int).compareTo(b['layoutStart'] as int));
     final group = <Map<String, dynamic>>[];
     final ends = <int>[];
@@ -1220,7 +1249,6 @@ class _TimetablePageState extends State<TimetablePage>
       final DateTime start = e['start'];
       final DateTime end = e['end'];
 
-      // 시간 정보를 제거하고 날짜만 비교
       final startDate = DateTime(
         start.year,
         start.month,
@@ -1233,7 +1261,6 @@ class _TimetablePageState extends State<TimetablePage>
         end.day,
       );
 
-      // 삼성 캘린더 종일 일정의 종료일은 다음 날 00:00으로 전달됨
       final bool endIsMidnight =
           end.hour == 0 &&
               end.minute == 0 &&
@@ -1244,7 +1271,6 @@ class _TimetablePageState extends State<TimetablePage>
           ? endDate.subtract(const Duration(days: 1))
           : endDate;
 
-      // 현재 주에 해당하는 날짜로 제한
       final weekEnd = weekStart.add(const Duration(days: 6));
 
       if (lastDate.isBefore(weekStart) ||
@@ -1488,7 +1514,7 @@ class _TimetablePageState extends State<TimetablePage>
                     final showTime = h >= 46 && w >= 40;
                     final showLocation = h >= 78 && w >= 40 && location.isNotEmpty;
                     return Padding(padding: EdgeInsets.symmetric(horizontal: w >= 30 ? 3 : 1, vertical: h >= 20 ? 3 : 0), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      if (showTime) Text('${data['starttime']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, color: ink.withOpacity(.7), height: 1.1)),
+                      if (showTime) Text('${data['_displayStartTime'] ?? data['starttime']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, color: ink.withOpacity(.7), height: 1.1)),
                       Flexible(child: Text(title, maxLines: math.max(1, ((h - (showTime ? 12 : 0) - (showLocation ? 12 : 0) - 6) / 12).floor()), overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, height: 1.15, fontWeight: FontWeight.w700, color: ink))),
                       if (showLocation) Text(location, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 9, height: 1.1, color: ink.withOpacity(.65))),
                     ]));
@@ -1518,10 +1544,10 @@ class _TimetableAddSheet extends StatefulWidget {
 }
 
 class _TimetableAddSheetState extends State<_TimetableAddSheet> {
+  bool _isSubmitting = false;
   static const Color _mainStayColor = Color(0xFF38BDF8);
   List<int> _selectedRepeatDays = [];
   DateTime? _repeatEndDate;
-  // 전역으로 통일된 kAppPaletteColors 사용
   final List<Color> _availableColors = kAppPaletteColors;
 
   Color _generateColorFromTitle(String title) {
@@ -2214,6 +2240,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
 
 
   Future<void> _submitSchedules() async {
+    if (!mounted || _isSubmitting) return;
     final uid =
         FirebaseAuth.instance.currentUser?.uid;
 
@@ -2222,6 +2249,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
       return;
     }
 
+    _isSubmitting = true;
     try {
       final firestore =
           FirebaseFirestore.instance;
@@ -2232,48 +2260,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           .collection('schedules');
 
       final batch = firestore.batch();
-
-      int getMinutes(
-          String startTime,
-          String endTime,
-          ) {
-        final startParts =
-        startTime.split(':');
-        final endParts =
-        endTime.split(':');
-
-        final startHour =
-        startParts.isNotEmpty
-            ? int.tryParse(startParts[0]) ?? 0
-            : 0;
-
-        final startMinute =
-        startParts.length > 1
-            ? int.tryParse(startParts[1]) ?? 0
-            : 0;
-
-        final endHour =
-        endParts.isNotEmpty
-            ? int.tryParse(endParts[0]) ?? 0
-            : 0;
-
-        final endMinute =
-        endParts.length > 1
-            ? int.tryParse(endParts[1]) ?? 0
-            : 0;
-
-        final start =
-            startHour * 60 + startMinute;
-
-        var end =
-            endHour * 60 + endMinute;
-
-        if (end <= start) {
-          end += 1440;
-        }
-
-        return end - start;
-      }
 
       DateTime makeDateTime(
           DateTime date,
@@ -2295,7 +2281,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           date.year,
           date.month,
           date.day,
-          hour.clamp(0, 23),
+          hour == 24 && minute == 0 ? 24 : hour.clamp(0, 23),
           minute.clamp(0, 59),
         );
       }
@@ -2376,12 +2362,19 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           baseDate.day,
         );
 
-        final targetMinutes = isAllDay
-            ? 1440
-            : getMinutes(
-          startTime,
-          endTime,
-        );
+        final selectedEndDate = DateTime.tryParse(
+          item['endDateStr']?.toString() ?? '',
+        ) ?? normalizedBaseDate;
+        final dayOffset = DateTime.utc(
+          selectedEndDate.year, selectedEndDate.month, selectedEndDate.day,
+        ).difference(DateTime.utc(
+          normalizedBaseDate.year, normalizedBaseDate.month, normalizedBaseDate.day,
+        )).inDays;
+
+        if (dayOffset < 0) {
+          _showSnack('종료 날짜는 시작 날짜보다 빠를 수 없습니다.');
+          return;
+        }
 
         final isRepeating =
             _selectedRepeatDays.isNotEmpty &&
@@ -2415,28 +2408,32 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           );
         }
 
+        if (targetDates.isEmpty) {
+          _showSnack('반복 기간에 해당하는 일정이 없습니다.');
+          return;
+        }
+
         for (final targetDate
         in targetDates) {
-          final startDateTime =
-          makeDateTime(
-            targetDate,
-            startTime,
+          final startDateTime = isAllDay
+              ? DateTime(targetDate.year, targetDate.month, targetDate.day)
+              : makeDateTime(targetDate, startTime);
+          final occurrenceEndDate = DateTime(
+            targetDate.year, targetDate.month, targetDate.day + dayOffset,
           );
 
           DateTime endDateTime;
 
           if (isAllDay) {
             endDateTime = DateTime(
-              targetDate.year,
-              targetDate.month,
-              targetDate.day,
-            ).add(
-              const Duration(days: 1),
+              occurrenceEndDate.year,
+              occurrenceEndDate.month,
+              occurrenceEndDate.day + 1,
             );
           } else {
             endDateTime =
                 makeDateTime(
-                  targetDate,
+                  occurrenceEndDate,
                   endTime,
                 );
 
@@ -2450,6 +2447,7 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             }
           }
 
+          final targetMinutes = endDateTime.difference(startDateTime).inMinutes;
           final dateStr =
           DateFormat('yyyy-MM-dd')
               .format(targetDate);
@@ -2561,6 +2559,8 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
           '일정 저장에 실패했습니다.',
         );
       }
+    } finally {
+      _isSubmitting = false;
     }
   }
 
@@ -2862,7 +2862,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
         crossAxisAlignment:
         CrossAxisAlignment.start,
         children: [
-          // 제목 + 색상
           Row(
             children: [
               Expanded(
@@ -2919,7 +2918,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ],
           ),
 
-          // 구분선
           Container(
             height: 1,
             color: dividerColor,
@@ -2930,12 +2928,10 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
 
           const SizedBox(height: 6),
 
-          // 날짜 / 시간
           Row(
             mainAxisAlignment:
             MainAxisAlignment.spaceBetween,
             children: [
-              // 시작 날짜 / 시간
               GestureDetector(
                 onTap: () async {
                   final picked =
@@ -3033,7 +3029,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
                 size: 18,
               ),
 
-              // 종료 날짜 / 시간
               GestureDetector(
                 onTap: () async {
                   final picked =
@@ -3094,7 +3089,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ],
           ),
 
-          // 구분선
           Container(
             height: 1,
             color: dividerColor,
@@ -3103,7 +3097,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 장소
           InkWell(
             onTap: () => _openMapSelection(item),
             child: Padding(
@@ -3139,7 +3132,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 구분선
           Container(
             height: 1,
             color: dividerColor,
@@ -3148,7 +3140,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 반복
           InkWell(
             onTap: _showRepeatDayPicker,
             child: Padding(
@@ -3178,7 +3169,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 구분선
           Container(
             height: 1,
             color: dividerColor,
@@ -3187,7 +3177,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 강제모드
           InkWell(
             onTap: () {
               setState(() {
@@ -3231,7 +3220,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 구분선
           Container(
             height: 1,
             color: dividerColor,
@@ -3240,7 +3228,6 @@ class _TimetableAddSheetState extends State<_TimetableAddSheet> {
             ),
           ),
 
-          // 알림
           InkWell(
             onTap: () {
               setState(() {
@@ -3454,19 +3441,15 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
   late bool _isForcedMode;
   bool _isLoading = false;
 
-  // 전역으로 통일된 kAppPaletteColors 사용
   final List<Color> _availableColors = kAppPaletteColors;
 
-  // 수정용 컨트롤러
   late TextEditingController _titleController;
   late TextEditingController _locationController;
 
-  // 장소 상세 정보 저장을 위한 변수
   String? _selectedPlaceAddress;
   double? _selectedLatitude;
   double? _selectedLongitude;
 
-  @override
   @override
   void initState() {
     super.initState();
@@ -3490,7 +3473,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
     _isForcedMode = forcedValue == true;
 
-    // 빈 문자열을 제외하고 실제 저장된 값 반환
     String firstValidText(List<dynamic> values) {
       for (final value in values) {
         if (value == null || value is Map) continue;
@@ -3508,7 +3490,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
       return '';
     }
 
-    // 유효한 좌표 반환
     double? firstValidCoordinate(
         List<dynamic> values, {
           required bool isLatitude,
@@ -3543,12 +3524,10 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     final Map<dynamic, dynamic> locationData =
     rawLocation is Map ? rawLocation : {};
 
-    // 일정 제목
     _titleController = TextEditingController(
       text: widget.schedule['title']?.toString() ?? '',
     );
 
-    // 사용자가 직접 지정한 장소명을 가장 먼저 불러온다.
     final String savedPlaceName = firstValidText([
       widget.schedule['place_name'],
       widget.schedule['placeName'],
@@ -3565,7 +3544,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
       text: savedPlaceName,
     );
 
-    // 저장된 장소 주소 복원
     final String savedAddress = firstValidText([
       widget.schedule['place_address'],
       widget.schedule['placeAddress'],
@@ -3576,7 +3554,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     _selectedPlaceAddress =
     savedAddress.isEmpty ? null : savedAddress;
 
-    // 저장된 위도 복원
     _selectedLatitude = firstValidCoordinate(
       [
         widget.schedule['place_lat'],
@@ -3589,7 +3566,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
       isLatitude: true,
     );
 
-    // 저장된 경도 복원
     _selectedLongitude = firstValidCoordinate(
       [
         widget.schedule['place_lng'],
@@ -3615,7 +3591,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     super.dispose();
   }
 
-  // 장소 선택 페이지(MapSelectionPage) 연동 메서드
   Future<void> _openMapSelection() async {
     if (!mounted || _isLoading) return;
 
@@ -3673,7 +3648,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    // 상단 장소 아이콘
                     Container(
                       width: 58,
                       height: 58,
@@ -3706,8 +3680,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
                     const SizedBox(height: 22),
 
-                    // 현재 지정된 장소
-                    // 카드 전체를 누르면 지도 화면으로 이동
                     Material(
                       color: surfaceColor,
                       borderRadius:
@@ -3797,7 +3769,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
                                   const SizedBox(width: 8),
 
-                                  // 지도 화면 이동 화살표
                                   const Icon(
                                     Icons.chevron_right_rounded,
                                     color: accent,
@@ -3813,8 +3784,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
                     const SizedBox(height: 22),
 
-                    // 장소 변경 버튼 삭제
-                    // 장소 지정 해제 버튼만 유지
                     SizedBox(
                       width: double.infinity,
                       height: 50,
@@ -3855,7 +3824,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
                     const SizedBox(height: 8),
 
-                    // 취소 버튼
                     SizedBox(
                       width: double.infinity,
                       height: 42,
@@ -3887,19 +3855,14 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
       if (!mounted || action == null) return;
 
-      // 장소 지정 해제
       if (action == 'remove') {
         await _clearSelectedPlace();
         return;
       }
 
-      // 현재 지정된 장소 카드를 누른 경우에만 지도 이동
       if (action != 'change') return;
     }
 
-    // ================================================
-    // 지도 선택 화면
-    // ================================================
 
     final DateTime targetDate =
         DateTime.tryParse(
@@ -4032,7 +3995,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
           .collection('schedules')
           .doc(docId);
 
-      // 장소명, 주소, 기존 GPS 좌표 모두 초기화
       final Map<String, dynamic> clearData = {
         'place_name': '',
         'placeName': '',
@@ -4064,7 +4026,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
         'updated_at': FieldValue.serverTimestamp(),
       };
 
-      // 기존 일정에만 적용
       await scheduleRef.update(clearData);
 
       if (!mounted) return;
@@ -4164,7 +4125,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     );
   }
 
-  // 변경된 모든 정보(제목, 장소, 강제모드, 색상 등)를 한 번에 저장하는 메서드
   Future<void> _updateScheduleChanges(BuildContext context) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
 
@@ -4212,14 +4172,34 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
             'calendar_event_id',
             isEqualTo: calendarEventId,
           )
-              .limit(1)
               .get();
 
-          if (query.docs.isNotEmpty) {
-            scheduleRef = query.docs.first.reference;
+          final calendarId = widget.schedule['calendar_id']?.toString();
+          final date = (widget.schedule['dateStr'] ??
+              widget.schedule['date_str'])?.toString();
+          final start = (widget.schedule['starttime'] ??
+              widget.schedule['startTime'])?.toString();
+
+          final matches = query.docs.where((doc) {
+            final data = doc.data();
+            return calendarId != null &&
+                calendarId.isNotEmpty &&
+                date != null &&
+                date.isNotEmpty &&
+                start != null &&
+                start.isNotEmpty &&
+                data['calendar_id']?.toString() == calendarId &&
+                (data['dateStr'] ?? data['date_str'])?.toString() == date &&
+                (data['starttime'] ?? data['startTime'])?.toString() == start;
+          }).toList();
+
+          if (matches.length == 1) {
+            scheduleRef = matches.single.reference;
           }
         }
       }
+
+      if (!mounted || !context.mounted) return;
 
       if (scheduleRef == null) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -4231,6 +4211,7 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
       }
 
       final existingSnapshot = await scheduleRef.get();
+      if (!mounted || !context.mounted) return;
 
       if (!existingSnapshot.exists) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -4802,8 +4783,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
         try {
           final plugin = DeviceCalendarPlugin();
 
-          // Native event IDs may identify an entire recurring series.
-          // Delete the source occurrence in Samsung Calendar instead.
           debugPrint("기기 원본 일정 삭제는 삼성 캘린더에서 진행하세요.");
         } catch (e) {
           debugPrint(
@@ -4882,7 +4861,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
     final Color colorBorder =
     isDark ? const Color(0xFF555555) : Colors.grey.shade300;
 
-    // 기기 캘린더(삼성캘린더 등) 연동 일정인지 확인하는 플래그
     final bool isDeviceCalendar =
         widget.schedule['is_device_calendar'] == true ||
             widget.schedule['is_samsung'] == true ||
@@ -4905,7 +4883,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 상단 바텀시트 인디케이터
               Center(
                 child: Container(
                   width: 40,
@@ -4918,7 +4895,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                 ),
               ),
 
-              // 제목 입력 + 삭제 버튼
               Row(
                 children: [
                   Expanded(
@@ -4953,7 +4929,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
                     ),
                   ),
 
-                  // 삼성캘린더/디바이스 캘린더 일정이 아닐 때만 삭제 버튼
                   if (!isDeviceCalendar) ...[
                     const SizedBox(width: 8),
                     IconButton(
@@ -4969,7 +4944,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
               const SizedBox(height: 20),
 
-              // 일정 색상
               Row(
                 children: [
                   Text(
@@ -5001,7 +4975,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
               const SizedBox(height: 16),
 
-              // 장소 입력
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 14,
@@ -5040,7 +5013,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
               const SizedBox(height: 16),
 
-              // 강제 모드
               SwitchListTile(
                 title: Text(
                   "강제모드 (일정 집중)",
@@ -5062,7 +5034,6 @@ class _ScheduleDetailSheetState extends State<ScheduleDetailSheet> {
 
               const SizedBox(height: 24),
 
-              // 저장 버튼
               SizedBox(
                 width: double.infinity,
                 height: 48,

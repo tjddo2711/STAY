@@ -79,7 +79,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   bool _isAlarmPlaying = false;
   bool _isSessionFinished = false;
   bool _isSnoozing = false;
-  bool _isPausedByAction = false; // 미루기/포기/광고 상태 전체 통제
+  bool _isPausedByAction = false;
   bool _isAppExitHandling = false;
   bool _isAppInForeground = true;
   bool _locationStreamBusy = false;
@@ -109,10 +109,9 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   final Color pointColor = const Color(0xFF6FD0F1);
   final Color bgColor = const Color(0xFFF0F4F8);
   final Set<String> _triggeredSchedules = {};
-  final double _allowedRadius = 100.0; // 오차 허용 반경(교수님 피드백 반영)
+  final double _allowedRadius = 100.0;
   final FlutterRingtonePlayer _ringtonePlayer = FlutterRingtonePlayer();
   final String bannerAdUnitId = 'ca-app-pub-1806802501961110/2044317820';
-  final TextEditingController _reasonController = TextEditingController();
   final User? user = FirebaseAuth.instance.currentUser;
   final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
 
@@ -136,18 +135,19 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   DateTime? _outStartTime;
   DateTime? _alarmSnoozeUntil;
   DateTime? _sessionStartTime;
-  DateTime? _sessionEndTime; // 추가
+  DateTime? _sessionEndTime;
   Position? _startPosition;
 
-  // Undefined name 오류 해결
   bool _isCalibrated = false;
   Timer? _departureTimer;
   RewardedAd? _rewardedAd;
+  Future<void>? _rewardedAdLoad;
+  bool _rewardedAdShowing = false;
+  bool _disposed = false;
   BannerAd? _bannerAd;
   Position? _lastPosition;
   int _elapsedSeconds = 0;
 
-  // 일반 모드에서 앱이 백그라운드로 이동해도 경과 시간을 정확히 계산하기 위한 기준 시각
   DateTime? _studySegmentStartedAt;
   int _studySegmentBaseSeconds = 0;
 
@@ -190,7 +190,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
   @override
   Future<bool> didPopRoute() async {
-    // 강제모드 공부 중에는 뒤로가기 버튼으로 TimerPage를 나갈 수 없음
     if (widget.forceMode &&
         !_isSessionFinished &&
         !_isWaitingForArrival) {
@@ -223,7 +222,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     if (warning != null && warning.isActive) {
       warning.navigator?.removeRoute(warning);
     }
-    // Firestore의 오프라인 쓰기 큐에 실패 기록을 남긴다.
     try {
       await _saveSessionResult(true, reason)
           .timeout(const Duration(seconds: 3));
@@ -262,15 +260,11 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   Future<void> _checkSessionIntegrity() async {
     if (_isSessionFinished || !_isCalibrated) return;
 
-    // 일반 학습 모드에서는 백그라운드 GPS 제한으로 인한 오탐 실패를 막는다.
-    // 앱 복귀(resumed) 직후 다시 권한과 위치 서비스를 확인한다.
     if (!widget.forceMode && !_isAppInForeground) return;
 
     await _checkLocationPermissionAndService();
   }
 
-  // Android가 직접 경과시간을 표시하므로 백그라운드에서 Dart 타이머가
-  // 정지해도 알림의 스톱워치는 계속 증가한다.
   Future<void> _notificationQueue = Future<void>.value();
   int _notificationRevision = 0;
 
@@ -335,7 +329,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     if (!mounted) return;
     _initAds().catchError((Object e) { debugPrint('광고 초기화 오류: $e'); });
     await _initializeSession();
-    if (mounted && !_isSessionFinished) _initLocationTracking();
+    if (mounted && !_isSessionFinished && user != null) _initLocationTracking();
   }
 
   Future<void> _initializeSession() async {
@@ -353,7 +347,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       double? lat = widget.initialLat;
       double? lng = widget.initialLng;
 
-      // 전달된 좌표가 없을 경우 세션 문서에서 장소 좌표 복구
       if (!widget.freeStudy && (lat == null ||
           lng == null ||
           !lat.isFinite ||
@@ -507,6 +500,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _disposed = true;
     if (_isCalibrated && !_isSessionFinished) {
       _syncElapsedFromClock(rebuild: false);
       if (widget.forceMode) {
@@ -514,7 +508,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         unawaited(_saveSessionResult(true, '학습 화면 비정상 종료')
             .catchError((Object e) { debugPrint('실패 기록 오류: $e'); }));
       } else {
-        // 일반 모드는 화면이 내려가더라도 실패 처리하지 않고 현재 타이머 상태를 보존한다.
         unawaited(_saveTimerState());
       }
     }
@@ -549,6 +542,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     _bannerRetryTimer?.cancel();
     _bannerAd?.dispose();
     _rewardedAd?.dispose();
+    _rewardedAd = null;
 
     WidgetsBinding.instance.removeObserver(this);
 
@@ -575,7 +569,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
       _syncElapsedFromClock(rebuild: false);
 
-      // 1시간 초과 학습은 정상 종료
       if (_elapsedSeconds > 3600) {
         await _showSuccessDialog();
         return;
@@ -734,13 +727,11 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
       _syncElapsedFromClock(rebuild: false);
 
-      // 사유 입력 중 1시간을 초과했다면 정상 종료
       if (_elapsedSeconds > 3600) {
         await _showSuccessDialog();
         return;
       }
 
-      // 포인트 결제 및 광고 중 학습시간 정지
       final wasRunning = _isTimerRunning;
 
       _isPausedByAction = true;
@@ -765,7 +756,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         return;
       }
 
-      // 1시간 이하 학습 실패 처리
       _isSessionFinished = true;
 
       _forceCleanupAll();
@@ -952,8 +942,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
       if (_isSessionFinished || !_isCalibrated) return;
 
-      // 일반 모드는 화면이 가려져도 실제 시작 시각을 기준으로 시간을 누적한다.
-      // 백그라운드에서는 UI 갱신용 1초 타이머만 멈추고 기준 시각은 유지한다.
       if (!widget.forceMode &&
           _isTimerRunning &&
           !_isSnoozing &&
@@ -996,14 +984,12 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
           _isTimerRunning &&
           !_isSnoozing &&
           !_isPausedByAction) {
-        // 백그라운드에 있던 시간을 실제 시각 차이로 한 번에 반영한다.
         _syncElapsedFromClock();
         _startStudyTicker();
         unawaited(_showStudyNotification());
         unawaited(_saveTimerState());
       }
 
-      // 기존 TimerPage를 유지한 채 GPS 확인을 다시 시작한다.
       _initLocationTracking();
       if (_isAlarmRunning && !_isDepartureDialogShowing && !_isSnoozing) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1077,7 +1063,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     _timeLeft = _formatTime(_elapsedSeconds);
   }
 
-  // [추가된 함수] 포인트 업데이트 로직 (Firestore 트랜잭션)
   Future<void> _updateUserPoints(int amount) async {
     if (user == null) return;
     final userRef = FirebaseFirestore.instance
@@ -1093,7 +1078,10 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         int currentPoints = 0;
         if (snapshot.exists) {
           final data = snapshot.data();
-          currentPoints = ((data?['point'] ?? data?['point'] ?? 0) as num).toInt();
+          final rawPoint = data?['point'];
+          currentPoints = rawPoint is num
+              ? rawPoint.toInt()
+              : int.tryParse(rawPoint?.toString() ?? '') ?? 0;
         }
 
         final updatedPoints = currentPoints + amount;
@@ -1111,8 +1099,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       debugPrint("포인트 변동 오류: $e");
     }
   }
-  // [수정된 함수] 포기 사유 입력 다이얼로그
-  // 포기 사유 입력 다이얼로그
   Future<String?> _showReasonInputDialog({required int penaltyPoints}) async {
     String reason = '';
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -1151,9 +1137,8 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     );
   }
 
-  // GPS 스트림과 별도 현재 위치 재조회로 화면 거리 갱신을 유지한다.
   void _initLocationTracking() {
-    if (!mounted || _isSessionFinished || _isForceExited || _locationTrackingStopped) return;
+    if (!mounted || _isSessionFinished || _isForceExited || _locationTrackingStopped || user == null) return;
     if (!widget.freeStudy && (_targetLat == null || _targetLng == null)) return;
     if (_positionStream == null && _isAppInForeground) {
       final LocationSettings settings = Platform.isAndroid
@@ -1192,7 +1177,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       unawaited(_pollLocation());
     });
     unawaited(_pollLocation());
-    // 서버 기록은 GPS 스트림과 분리해 네트워크 지연이 이탈 경보를 막지 않게 한다.
     if (_locationTimer?.isActive == true) return;
     _locationTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
       if (!mounted || _isSessionFinished || _isForceExited) { timer.cancel(); return; }
@@ -1284,7 +1268,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     } catch (e) { debugPrint('이탈 알림 오류: $e'); }
   }
 
-  // 1. 포인트 체크 후 액션 수행 (미루기/포기 통합 로직)
   Future<bool> _payWithTopUp(int cost) async {
     if (user == null) return false;
     final ref = FirebaseFirestore.instance.collection('users').doc(user!.uid).collection('user_profile').doc('current');
@@ -1318,7 +1301,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
 
 
-// 중도 해제 버튼을 눌렀을 때 실행되는 함수
   Future<void> _onCancelBeforeStart() async {
     if (_isSessionFinished || _isPausedByAction || !mounted) return;
     if (widget.freeStudy && !_isCalibrated) {
@@ -1330,7 +1312,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     await _giveUpFromLocation();
   }
 
-  // 포기 사유, 차감 및 실패 기록을 하나의 트랜잭션으로 처리한다.
   Future<void> _giveUpFromLocation() async {
     if (!mounted || _isSessionFinished || _isPausedByAction ||
         user == null || _sessionId == null) return;
@@ -1437,8 +1418,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     _lastPosition = position;
     if (widget.freeStudy && !_isCalibrated) { _targetLat = position.latitude; _targetLng = position.longitude; }
     if (_targetLat == null || _targetLng == null) return;
-    // 최초 도착 지점이 아닌 지정된 학습 장소를 계속 기준으로 사용한다.
-    // 자유 학습의 경우 최초 GPS 위치가 _targetLat/_targetLng에 저장된다.
     final distance = Geolocator.distanceBetween(
         _targetLat!, _targetLng!,
         position.latitude, position.longitude);
@@ -1448,12 +1427,8 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       _locationUnavailable = false;
       _isInitializing = false;
     });
-    // 광고/포인트 처리 중에도 거리는 표시하되 기존 경고·결제 상태는 건드리지 않는다.
     if (_isPausedByAction) return;
 
-    // 미루기 중에도 GPS를 계속 확인한다. 100m 이내이면 아래의
-    // 도착/복귀 로직이 즉시 스톱워치를 시작한다.
-    // 10분이 지났고 여전히 밖이면 기존 위치 이탈 경고를 다시 표시한다.
     if (_isSnoozing && distance > _allowedRadius &&
         _snoozeDeadline != null &&
         !DateTime.now().isBefore(_snoozeDeadline!)) {
@@ -1521,31 +1496,30 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     final now = DateTime.now();
     final actualMinutes = _elapsedSeconds ~/ 60;
 
-    // 시작 시간이 없으면 현재 시간 기준 시작 혹은 계산된 시간으로 대체
     final startTimeStr = _sessionStartTime?.toIso8601String() ??
         now.subtract(Duration(seconds: _elapsedSeconds)).toIso8601String();
     final endTimeStr = now.toIso8601String();
 
     await sessionRef.set({
-      'schedule_id': _sessionId,                     // 연결된 일정 ID
-      'date': dateKey,                               // yyyy-MM-dd
-      'subject': _activeTitle,                       // 공부 과목
-      'place_name': widget.placeName ?? '',          // 공부 장소명
-      'place_address': '',                           // 장소 주소 (기본값 설정)
-      'start_time': startTimeStr,                    // 시작 시간
-      'end_time': endTimeStr,                        // 종료 시간
-      'study_minutes': actualMinutes,                // 실제 공부시간 (분 단위)
-      'gps_lat': _calibratedLat,                     // 실제 GPS 위도
-      'gps_lng': _calibratedLng,                     // 실제 GPS 경도
-      'distance_from_home': _movementDistance.toInt(), // 집/기준점과의 거리
-      'departure_count': _departureCounter,          // 자리 이탈 횟수
-      'arrival_verified': _isCalibrated,             // 도착 여부
+      'schedule_id': _sessionId,
+      'date': dateKey,
+      'subject': _activeTitle,
+      'place_name': widget.placeName ?? '',
+      'place_address': '',
+      'start_time': startTimeStr,
+      'end_time': endTimeStr,
+      'study_minutes': actualMinutes,
+      'gps_lat': _calibratedLat,
+      'gps_lng': _calibratedLng,
+      'distance_from_home': _movementDistance.toInt(),
+      'departure_count': _departureCounter,
+      'arrival_verified': _isCalibrated,
       'is_success': !isFailed,
       'study_seconds': _elapsedSeconds,
-      'heartbeat_at': FieldValue.serverTimestamp(),                       // 성공 여부
-      'is_failed': isFailed,                         // 실패 여부
-      'stop_time': isFailed ? endTimeStr : null,     // 중단 시간
-      'give_up_reason': isFailed ? reason : '',      // 포기/실패 이유
+      'heartbeat_at': FieldValue.serverTimestamp(),
+      'is_failed': isFailed,
+      'stop_time': isFailed ? endTimeStr : null,
+      'give_up_reason': isFailed ? reason : '',
       'created_at': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
   }
@@ -1843,7 +1817,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
 
   String _normalizeTime(String input) {
-    // "9:5" → "09:05"
     final parts = input.split(':');
     if (parts.length != 2) return input;
 
@@ -2098,8 +2071,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       _isTimerRunning = false;
     });
 
-    // 미루기 화면에서도 기존 위치 스트림/재조회가 계속 작동한다.
-    // 앱이 일시 정지되어도 실제 종료 시각을 기준으로 남은 시간을 계산한다.
     _snoozeTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted || _isSessionFinished || !_isSnoozing) {
         timer.cancel();
@@ -2121,8 +2092,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       setState(() => _snoozeRemainingSeconds = remaining);
     }
     if (remaining == 0 && !_isPausedByAction) {
-      // 위치 확인 전에는 공부 시간을 재개하지 않는다.
-      // 다음 유효 GPS 좌표에서 복귀 또는 이탈 경고를 결정한다.
       unawaited(_pollLocation(force: true));
     }
   }
@@ -2176,53 +2145,56 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
 
 
-// 5. 보상형 광고 로직 (반환 타입 수정 완료)
   Future<bool> _watchRewardedAd() async {
-    final completer = Completer<bool>();
+    if (_disposed || !mounted || _rewardedAdShowing) return false;
 
-    if (_rewardedAd == null) {
-      RewardedAd.load(
-        adUnitId: 'ca-app-pub-3940256099942544/5224354917',
-        request: const AdRequest(),
-        rewardedAdLoadCallback: RewardedAdLoadCallback(
-          onAdLoaded: (ad) {
-            _rewardedAd = ad;
-            _showAdInternal(completer);
-          },
-          onAdFailedToLoad: (error) {
-            completer.complete(false);
-          },
-        ),
+    _rewardedAdShowing = true;
+    try {
+      await _loadRewardedAd();
+
+      if (_disposed || !mounted) return false;
+
+      final ad = _rewardedAd;
+      if (ad == null) return false;
+      _rewardedAd = null;
+
+      final completer = Completer<bool>();
+      bool earned = false;
+      bool released = false;
+
+      void finish(bool success) {
+        if (released) return;
+        released = true;
+        ad.dispose();
+        if (!completer.isCompleted) completer.complete(success);
+      }
+
+      ad.fullScreenContentCallback = FullScreenContentCallback(
+        onAdDismissedFullScreenContent: (_) => finish(earned),
+        onAdFailedToShowFullScreenContent: (_, error) {
+          debugPrint('광고 재생 실패: $error');
+          finish(false);
+        },
       );
-    } else {
-      _showAdInternal(completer);
+
+      try {
+        await ad.show(
+          onUserEarnedReward: (_, reward) {
+            earned = true;
+          },
+        );
+      } catch (e) {
+        debugPrint('광고 실행 오류: $e');
+        finish(false);
+      }
+
+      return await completer.future;
+    } finally {
+      _rewardedAdShowing = false;
+      if (!_disposed && mounted && !_isSessionFinished) {
+        unawaited(_loadRewardedAd());
+      }
     }
-
-    return completer.future;
-  }// 기존 _stopAlarm 함수 전체 삭제 후 교체
-
-  void _showAdInternal(Completer<bool> completer) {
-    bool earned = false;
-    _rewardedAd!.fullScreenContentCallback = FullScreenContentCallback(
-      onAdDismissedFullScreenContent: (ad) {
-        ad.dispose();
-        _rewardedAd = null;
-        _loadRewardedAd();
-        if (!completer.isCompleted) completer.complete(earned);
-      },
-      onAdFailedToShowFullScreenContent: (ad, err) {
-        ad.dispose();
-        _rewardedAd = null;
-        _loadRewardedAd();
-        if (!completer.isCompleted) completer.complete(false);
-      },
-    );
-
-    _rewardedAd!.show(
-      onUserEarnedReward: (ad, reward) {
-        earned = true;
-      },
-    );
   }
 
   void _stopAlarm() {
@@ -2395,49 +2367,34 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       ),
     );
   }
-  void _showRewardedAdAndReward(Function onAction) {
-    if (_rewardedAd != null) {
-      _rewardedAd!.fullScreenContentCallback = FullScreenContentCallback(
-        onAdDismissedFullScreenContent: (ad) {
-          ad.dispose();
-          _loadRewardedAd();
-        },
-        onAdFailedToShowFullScreenContent: (ad, err) {
-          ad.dispose();
-          _loadRewardedAd();
-        },
-      );
-      _rewardedAd!.show(onUserEarnedReward: (ad, reward) async {
-        await _updateUserPoints(100);
-        onAction();
-      });
-    } else {
-      _loadRewardedAd();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("광고가 준비되지 않았습니다. 잠시 후 다시 시도해주세요.")),
-      );
-    }
+  Future<void> _showRewardedAdAndReward(Function onAction) async {
+    if (!await _watchRewardedAd() || !mounted || _disposed) return;
+    await _updateUserPoints(100);
+    if (mounted && !_disposed) onAction();
   }
-  void _showRewardedAdAndExecute(Function onSuccess) {
-    setState(() {
-      _isPausedByAction = true;
-    });
+
+  Future<void> _showRewardedAdAndExecute(Function onSuccess) async {
+    if (!mounted || _disposed || _isPausedByAction) return;
+    setState(() => _isPausedByAction = true);
     _stopAlarm();
 
-    _watchRewardedAd().then((success) {
-      setState(() {
-        _isPausedByAction = false;
-      });
-      if (success) {
-        onSuccess();
-      } else {
-        _showSnack("광고 시청에 실패했거나 취소되었습니다.");
+    bool success = false;
+    try {
+      success = await _watchRewardedAd();
+    } finally {
+      if (mounted && !_disposed) {
+        setState(() => _isPausedByAction = false);
       }
-    });
+    }
+
+    if (!mounted || _disposed) return;
+    if (success) {
+      onSuccess();
+    } else {
+      _showSnack('광고 시청에 실패했거나 취소되었습니다.');
+    }
   }
 
-
-// [통합본] 현재 포인트 조회
   Future<int> _getCurrentPoints() async {
     if (user == null) return 0;
 
@@ -2452,8 +2409,10 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       if (doc.exists) {
         final data = doc.data();
 
-        return ((data?['point'] ?? 0) as num)
-            .toInt();
+        final rawPoint = data?['point'];
+        return rawPoint is num
+            ? rawPoint.toInt()
+            : int.tryParse(rawPoint?.toString() ?? '') ?? 0;
       }
     } catch (e) {
       debugPrint(
@@ -2517,7 +2476,7 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
   }
 
   int _calculatePoints(int minutes) {
-    int hours = minutes ~/ 60; // 정수 나눗셈을 통해 시간 단위만 산출 (예: 119분 / 60 = 1시간)
+    int hours = minutes ~/ 60;
     return hours * 100;
   }
 
@@ -2610,7 +2569,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                   mainAxisSize: MainAxisSize.min,
                   children: [
 
-                    // 학습 완료 아이콘
                     Container(
                       width: 90,
                       height: 90,
@@ -2651,7 +2609,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                     const SizedBox(height: 18),
 
-                    // 완료 제목
                     Text(
                       '학습 완료!',
                       style: TextStyle(
@@ -2676,7 +2633,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                     const SizedBox(height: 24),
 
-                    // 학습 결과 카드
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.all(20),
@@ -2732,7 +2688,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                           const SizedBox(height: 15),
 
-                          // 획득 포인트
                           Row(
                             children: [
                               Container(
@@ -2784,7 +2739,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                     const SizedBox(height: 22),
 
-                    // 광고 시청 후 2배 적립
                     if (points > 0) ...[
                       SizedBox(
                         width: double.infinity,
@@ -2865,7 +2819,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                       const SizedBox(height: 10),
                     ],
 
-                    // 기본 포인트 받기
                     SizedBox(
                       width: double.infinity,
                       height: 50,
@@ -2910,7 +2863,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
       },
     );
 
-    // 기존 광고 보상 처리
     bool earned = false;
 
     if (doubleReward == true) {
@@ -2921,7 +2873,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
     final reward = points * (earned ? 2 : 1);
 
-    // 기존 학습 기록 및 포인트 저장
     try {
 
       if (user != null && _sessionId != null) {
@@ -3021,8 +2972,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
           final data =
           sessionSnapshot.data() as Map<String, dynamic>;
 
-          // 이미 성공/실패 처리된 세션이면
-          // 절대로 다시 100P 차감하지 않음
           if (data['is_failed'] == true ||
               data['is_success'] == true) {
             return;
@@ -3155,17 +3104,57 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
     });
   }
 
-  Future<void> _loadRewardedAd() async {
-    RewardedAd.load(
-      adUnitId: 'ca-app-pub-3940256099942544/5224354917',
-      request: const AdRequest(),
-      rewardedAdLoadCallback: RewardedAdLoadCallback(
-        onAdLoaded: (ad) => _rewardedAd = ad,
-        onAdFailedToLoad: (_) => _rewardedAd = null,
-      ),
-    );
-  }
+  Future<void> _loadRewardedAd() {
+    if (_disposed || !mounted || _rewardedAd != null) {
+      return Future<void>.value();
+    }
 
+    final pending = _rewardedAdLoad;
+    if (pending != null) return pending;
+
+    final completer = Completer<void>();
+    _rewardedAdLoad = completer.future;
+    Timer? timeout;
+
+    void finish() {
+      timeout?.cancel();
+      if (completer.isCompleted) return;
+      _rewardedAdLoad = null;
+      completer.complete();
+    }
+
+    timeout = Timer(const Duration(seconds: 20), finish);
+
+    try {
+      RewardedAd.load(
+        adUnitId: 'ca-app-pub-3940256099942544/5224354917',
+        request: const AdRequest(),
+        rewardedAdLoadCallback: RewardedAdLoadCallback(
+          onAdLoaded: (ad) {
+            if (_disposed || !mounted || completer.isCompleted ||
+                _rewardedAd != null) {
+              ad.dispose();
+            } else {
+              _rewardedAd = ad;
+            }
+            finish();
+          },
+          onAdFailedToLoad: (error) {
+            debugPrint('광고 로딩 실패: $error');
+            finish();
+          },
+        ),
+      ).catchError((Object error) {
+        debugPrint('광고 요청 실패: $error');
+        finish();
+      });
+    } catch (e) {
+      debugPrint('광고 요청 오류: $e');
+      finish();
+    }
+
+    return completer.future;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -3207,7 +3196,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         : '학습 대기 중';
 
 
-    // 1시간마다 원형 진행률 초기화
     final double progressValue = (
         _isSnoozing
             ? _snoozeRemainingSeconds / 600
@@ -3246,9 +3234,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
         )
             : null,
 
-        // =====================================
-        // 상단 STAY 로고
-        // =====================================
         appBar: AppBar(
           automaticallyImplyLeading: false,
           backgroundColor: backgroundColor,
@@ -3328,9 +3313,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                         Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            // =====================================
-                            // 학습 장소 카드
-                            // =====================================
                             Container(
                               width: double.infinity,
 
@@ -3517,7 +3499,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                               children: [
 
-                                // 흰색 원형 내부
                                 Container(
                                   width:
                                   timerSize - ringWidth * 2,
@@ -3531,8 +3512,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                                   ),
                                 ),
 
-                                // 실제 원형 진행 바
-                                // 12시 방향부터 시계 방향
                                 Positioned.fill(
                                   child:
                                   TweenAnimationBuilder<double>(
@@ -3561,12 +3540,9 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                                         strokeCap:
                                         StrokeCap.round,
 
-                                        // 별도로 만든 원형 배경 사용
                                         backgroundColor:
                                         Colors.transparent,
 
-                                        // Material 테마에 의한
-                                        // 원형 바 간격 및 위치 차이 방지
                                         strokeAlign: -1,
 
                                         valueColor:
@@ -3579,9 +3555,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                                   ),
                                 ),
 
-                                // =====================================
-                                // 원 내부 학습 정보
-                                // =====================================
                                 SizedBox(
                                   width: timerSize * 0.78,
                                   height: timerSize * 0.72,
@@ -3595,7 +3568,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                                       children: [
 
-                                        // 학습 상태
                                         Row(
                                           mainAxisSize:
                                           MainAxisSize.min,
@@ -3632,7 +3604,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                                         const SizedBox(height: 16),
 
-                                        // 누적 학습 시간
                                         Text(
                                           _isSnoozing
                                               ? _formatTime(
@@ -3676,9 +3647,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                         ),
 
-                        // =====================================
-                        // 하단 버튼
-                        // =====================================
                         Column(
                           mainAxisSize: MainAxisSize.min,
 
@@ -3687,7 +3655,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
 
                           children: [
 
-                            // 강제 모드는 일반 스톱워치 화면에서만 표시한다.
                             if (!_isSnoozing) ...[
                               OutlinedButton.icon(
                                 onPressed: _isTimerRunning && !_isSessionFinished && !_isSnoozing && !_isAlarmRunning && !_isPausedByAction ? _enterCameraMode : null,
@@ -3700,7 +3667,6 @@ class _TimerPageState extends State<TimerPage> with WidgetsBindingObserver {
                               ),
                               const SizedBox(height: 10),
                             ],
-                            // 학습 종료 버튼
                             ConstrainedBox(
                               constraints:
                               const BoxConstraints(

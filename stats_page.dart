@@ -20,9 +20,6 @@ class StatsPage extends StatefulWidget {
 }
 
 class _StatsPageState extends State<StatsPage> {
-  // ─────────────────────────────────────────────
-  // THEME
-  // ─────────────────────────────────────────────
 
   final Color primary = const Color(0xFF38BDF8);
   final Color primaryLight = const Color(0xFFEAF8FF);
@@ -35,14 +32,10 @@ class _StatsPageState extends State<StatsPage> {
   final Color red = const Color(0xFFFF5C69);
 
 
-  // ─────────────────────────────────────────────
-  // STATE
-  // ─────────────────────────────────────────────
 
   bool _isLoadingSessions = true;
   bool _sessionLoadFailed = false;
 
-  // AI 학습 피드백 및 포인트 상태
   bool _isAnalyzing = false;
   String? _aiFeedbackResult;
 
@@ -91,9 +84,6 @@ class _StatsPageState extends State<StatsPage> {
     _loadAllSessions();
   }
 
-  // ─────────────────────────────────────────────
-  // FIRESTORE
-  // ─────────────────────────────────────────────
 
   Future<void> _loadAllSessions({bool throwOnError = false}) async {
     final user = FirebaseAuth.instance.currentUser;
@@ -102,6 +92,7 @@ class _StatsPageState extends State<StatsPage> {
       if (mounted) {
         setState(() {
           _cachedSessions = [];
+          _sessionLoadFailed = false;
           _isLoadingSessions = false;
         });
       }
@@ -114,13 +105,10 @@ class _StatsPageState extends State<StatsPage> {
         .collection('study_sessions');
 
     try {
-      // start_time으로 orderBy하지 않고 모든 세션을 가져온다.
-      // 일부 문서에 start_time이 없거나 형식이 달라도 누락되지 않게 한다.
       final snapshot = await ref.get().timeout(const Duration(seconds: 15));
 
       final docs = snapshot.docs.toList();
 
-      // 최신 날짜순으로 앱에서 직접 정렬
       docs.sort((a, b) {
         final dateA = _parseSessionDate(a.data());
         final dateB = _parseSessionDate(b.data());
@@ -134,7 +122,7 @@ class _StatsPageState extends State<StatsPage> {
 
       debugPrint('study_sessions 총 ${docs.length}개 로드');
 
-      if (!mounted) return;
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) return;
 
       setState(() {
         _cachedSessions = docs;
@@ -146,7 +134,7 @@ class _StatsPageState extends State<StatsPage> {
       debugPrint('study_sessions 로드 실패: $e');
       debugPrint('$stackTrace');
 
-      if (!mounted) return;
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) return;
 
       setState(() {
         _cachedSessions = [];
@@ -241,14 +229,10 @@ class _StatsPageState extends State<StatsPage> {
       }
     });
   }
-  // ─────────────────────────────────────────────
-  // SESSION DATE
-  // ─────────────────────────────────────────────
 
   DateTime? _parseSessionDate(
       Map<String, dynamic> data,
       ) {
-    // 1순위: 실제 공부 날짜
     final rawDate = data['date'];
 
     if (rawDate is Timestamp) {
@@ -273,7 +257,6 @@ class _StatsPageState extends State<StatsPage> {
       final value = rawDate.trim();
 
       if (value.isNotEmpty) {
-        // yyyy-MM-dd
         final match = RegExp(
           r'^(\d{4})-(\d{1,2})-(\d{1,2})',
         ).firstMatch(value);
@@ -294,7 +277,6 @@ class _StatsPageState extends State<StatsPage> {
           }
         }
 
-        // ISO 날짜 등 다른 문자열 형식
         final parsed = DateTime.tryParse(value);
 
         if (parsed != null) {
@@ -307,7 +289,6 @@ class _StatsPageState extends State<StatsPage> {
       }
     }
 
-    // 2순위: start_time
     final rawStartTime = data['start_time'];
 
     if (rawStartTime is Timestamp) {
@@ -344,7 +325,6 @@ class _StatsPageState extends State<StatsPage> {
       }
     }
 
-    // 3순위: created_at
     final rawCreatedAt = data['created_at'];
 
     if (rawCreatedAt is Timestamp) {
@@ -393,9 +373,6 @@ class _StatsPageState extends State<StatsPage> {
         0;
   }
 
-  // ─────────────────────────────────────────────
-  // STATISTICS
-  // ─────────────────────────────────────────────
 
   Future<Map<String, dynamic>> _loadStats() async => _calculateStats();
 
@@ -442,13 +419,10 @@ class _StatsPageState extends State<StatsPage> {
       final bool isFailed =
           data['is_failed'] == true;
 
-      // 총 학습시간은 성공 및 실패 여부와 관계없이 합산
-      // 1분만 공부해도 총 학습시간에 반영
       if (studySeconds > 0) {
         totalSeconds += studySeconds;
       }
 
-      // 성공 및 실패 통계
       if (isSuccess || isFailed) {
         totalDepartureCount += departureCount;
 
@@ -459,7 +433,6 @@ class _StatsPageState extends State<StatsPage> {
         }
       }
 
-      // 집중도 분석은 30분 이상 종료된 학습만 적용
       if (!_isValidFocusSession(data)) {
         continue;
       }
@@ -562,7 +535,6 @@ class _StatsPageState extends State<StatsPage> {
     return {
       'chartData': _processChartData(filteredSessions),
 
-      // 실제 학습시간 전체 합산
       'totalStudySeconds': totalSeconds,
       'totalStudyMinutes': totalSeconds ~/ 60,
       'totalStudyHours': totalSeconds / 3600,
@@ -596,52 +568,27 @@ class _StatsPageState extends State<StatsPage> {
     final DateTime? sessionDate =
     _parseSessionDate(data);
 
-    // ─────────────────────────────────────
-    // 1. Firestore Timestamp
-    // ─────────────────────────────────────
     if (rawStartTime is Timestamp) {
       final dateTime = rawStartTime.toDate().toLocal();
 
       return dateTime;
     }
 
-    // ─────────────────────────────────────
-    // 2. DateTime
-    // ─────────────────────────────────────
     if (rawStartTime is DateTime) {
       return rawStartTime.toLocal();
     }
 
-    // ─────────────────────────────────────
-    // 3. String
-    // ─────────────────────────────────────
     if (rawStartTime is String) {
       String value = rawStartTime.trim();
 
-      if (value.isEmpty) {
-        return null;
-      }
-
-      // 앞뒤 따옴표 제거
       value = value.replaceAll('"', '').trim();
 
-      // ─────────────────────────────────
-      // 3-1. 완전한 날짜 + 시간
-      //
-      // 2026-09-22 19:00:00
-      // 2026-09-22T19:00:00
-      // ─────────────────────────────────
       final fullDateTime = DateTime.tryParse(value);
 
       if (fullDateTime != null) {
         return fullDateTime.toLocal();
       }
 
-      // ─────────────────────────────────
-      // 3-2. "19:00"
-      // 3-3. "19:00:00"
-      // 3-4. "07:00"
-      // ─────────────────────────────────
       final timeMatch = RegExp(
         r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$',
       ).firstMatch(value);
@@ -681,13 +628,6 @@ class _StatsPageState extends State<StatsPage> {
         }
       }
 
-      // ─────────────────────────────────
-      // 3-5. 오전/오후 형식
-      //
-      // 오전 7:00
-      // 오후 7:00
-      // 오전 07:30:00
-      // ─────────────────────────────────
       final koreanTimeMatch = RegExp(
         r'^(오전|오후)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$',
       ).firstMatch(value);
@@ -738,13 +678,6 @@ class _StatsPageState extends State<StatsPage> {
         }
       }
 
-      // ─────────────────────────────────
-      // 3-6. AM / PM 형식
-      //
-      // 7:00 PM
-      // 07:00 PM
-      // 7:00:00 PM
-      // ─────────────────────────────────
       final amPmMatch = RegExp(
         r'^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$',
         caseSensitive: false,
@@ -797,10 +730,6 @@ class _StatsPageState extends State<StatsPage> {
       }
     }
 
-    // ─────────────────────────────────────
-    // 4. start_time을 못 읽은 경우
-    // end_time 또는 study_minutes를 활용하여 역산
-    // ─────────────────────────────────────
     final rawEndTime = data['end_time'];
     final studySeconds = _studySeconds(data);
 
@@ -829,17 +758,13 @@ class _StatsPageState extends State<StatsPage> {
     for (final doc in docs) {
       final data = doc.data();
 
-      // 성공·실패 여부 및 30분 제한 없이 실제 공부 시간 반영
       final int studySeconds = _studySeconds(data);
 
       if (studySeconds <= 0) continue;
 
-      // 초 단위 데이터를 분 단위로 변환
-      // 60초 = 1분
       final double minutes = studySeconds / 60.0;
 
       if (_selectedTab == 0) {
-        // 일간: 시간대별 공부 시간
         final startTime = _parseSessionStartTime(data);
 
         if (startTime == null) continue;
@@ -854,13 +779,11 @@ class _StatsPageState extends State<StatsPage> {
         if (date == null) continue;
 
         if (_selectedTab == 1) {
-          // 주간: 요일별 공부 시간
           final int weekday = date.weekday;
 
           chartData[weekday] =
               (chartData[weekday] ?? 0.0) + minutes;
         } else {
-          // 월간: 날짜별 공부 시간
           final int day = date.day;
 
           chartData[day] =
@@ -872,9 +795,6 @@ class _StatsPageState extends State<StatsPage> {
     return chartData;
   }
 
-  // ─────────────────────────────────────────────
-  // AI
-  // ─────────────────────────────────────────────
   bool get _dark => Theme.of(context).brightness == Brightness.dark;
   Color get _ink => _dark ? Colors.white : text;
   Color get _muted => _dark ? Colors.white70 : subText;
@@ -1031,9 +951,6 @@ class _StatsPageState extends State<StatsPage> {
 
   Widget _metric(String label, String value, IconData icon) => Container(height: 98, padding: const EdgeInsets.all(12), decoration: _cardDecoration(), child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [Row(mainAxisAlignment: MainAxisAlignment.center, children: [Icon(icon, color: primary, size: 25), const SizedBox(width: 6), Flexible(child: Text(label, style: TextStyle(color: _ink, fontSize: 14.5)))]), const SizedBox(height: 9), FittedBox(fit: BoxFit.scaleDown, child: Text(value, style: TextStyle(color: _ink, fontSize: 20, fontWeight: FontWeight.w900)))]));
 
-  // ─────────────────────────────────────────────
-  // AI FEEDBACK / POINTS
-  // ─────────────────────────────────────────────
 
   int _pointBalance(Map<String, dynamic>? data) {
     return _toInt(data?['point'] ?? data?['points']);
@@ -1048,8 +965,6 @@ class _StatsPageState extends State<StatsPage> {
     return null;
   }
 
-  // 선택 데이터는 권한 또는 네트워크 문제로 읽지 못해도
-  // 핵심 학습 기록 분석 자체가 중단되지 않도록 별도로 읽는다.
   Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>>
   _readOptionalCollection(
       CollectionReference<Map<String, dynamic>> collection,
@@ -1234,7 +1149,6 @@ class _StatsPageState extends State<StatsPage> {
     return clipped.trimRight();
   }
 
-  // 문장부호/공백만 바꾼 응답도 동일한 응답으로 판단한다.
   String _normalizeFeedback(String value) => value.toLowerCase()
       .replaceAll(RegExp(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-z0-9]'), '');
 
@@ -1282,10 +1196,6 @@ class _StatsPageState extends State<StatsPage> {
     String currentStage = '포인트 확인';
 
     try {
-      // App Check 토큰을 여기서 직접 갱신하지 않는다.
-      // FirebaseAppCheck는 main()에서 한 번 활성화하고,
-      // Firebase AI SDK가 요청 시 자동으로 토큰을 가져오고 갱신하도록 맡긴다.
-      // 1. 서버의 최신 포인트 확인
       final account = await profileRef
           .get(const GetOptions(source: Source.server))
           .timeout(const Duration(seconds: 15));
@@ -1301,7 +1211,6 @@ class _StatsPageState extends State<StatsPage> {
         return;
       }
 
-      // 이전 피드백을 서버에서 읽어 앱을 재실행해도 반복을 막는다.
       currentStage = '이전 피드백 조회';
       final history = await root.collection('ai_feedback_diaries')
           .orderBy('created_at', descending: true)
@@ -1328,7 +1237,6 @@ class _StatsPageState extends State<StatsPage> {
       ];
       final perspectiveOffset = Random().nextInt(perspectives.length);
 
-      // 2. 최근 7일간 학습 기록 준비
       currentStage = '최근 학습 기록 조회';
       await _loadAllSessions(throwOnError: true);
 
@@ -1374,7 +1282,6 @@ class _StatsPageState extends State<StatsPage> {
           }
         }
 
-        // 명시적으로 시간 일정이라고 저장된 경우는 종일 일정으로 보지 않는다.
         if (data['is_all_day'] == false ||
             data['all_day'] == false ||
             data['allDay'] == false ||
@@ -1400,8 +1307,6 @@ class _StatsPageState extends State<StatsPage> {
 
       currentStage = '부가 학습 데이터 조회';
 
-      // 일기·일정·즐겨찾기는 선택 데이터다.
-      // 일부 컬렉션을 읽을 수 없어도 나머지 데이터로 분석을 진행한다.
       final diaryDocs = _readOptionalCollection(
         root.collection('study_diaries'),
         'study_diaries',
@@ -1413,8 +1318,8 @@ class _StatsPageState extends State<StatsPage> {
       );
 
       final favoritePlaceDocs = _readOptionalCollection(
-        root.collection('favorite_places'),
-        'favorite_places',
+        root.collection('favorite_locations'),
+        'favorite_locations',
       );
 
       if (!mounted ||
@@ -1422,12 +1327,12 @@ class _StatsPageState extends State<StatsPage> {
         return;
       }
 
-      // 3. 세션 데이터 집계
       final weekSessions = _cachedSessions.where((doc) {
         return inPeriod(_parseSessionDate(doc.data()));
       }).toList();
 
       int totalSeconds = 0;
+      int completedSeconds = 0;
       int completedCount = 0;
       int successCount = 0;
       int failedCount = 0;
@@ -1483,8 +1388,8 @@ class _StatsPageState extends State<StatsPage> {
         final markedCompleted = _isCompletedSession(data);
         if (markedCompleted) {
           completedCount++;
+          completedSeconds += seconds;
           final markedFailed = data['is_failed'] == true;
-          // 1시간 미만의 학습은 기존 AI 분석 기준에 따라 실패로 분류한다.
           final isFailed = markedFailed || seconds < 3600;
           if (isFailed) {
             failedCount++;
@@ -1574,10 +1479,11 @@ class _StatsPageState extends State<StatsPage> {
       final favoritePlaces = (await favoritePlaceDocs).map((doc) {
         final data = doc.data();
         return {
-          'place_name': data['place_name']?.toString() ??
+          'place_name': data['location_name']?.toString() ??
+              data['place_name']?.toString() ??
               data['name']?.toString() ??
               '',
-          'is_favorite': data['is_favorite'] == true,
+          'is_favorite': true,
         };
       }).where((place) {
         return (place['place_name']?.toString().trim().isNotEmpty ?? false);
@@ -1600,7 +1506,6 @@ class _StatsPageState extends State<StatsPage> {
         }).toList();
       }
 
-      // 위에서 서버에서 읽은 최신 프로필 데이터를 재사용한다.
       final profileData = account.data() ?? <String, dynamic>{};
 
       final statsForAi = <String, dynamic>{
@@ -1623,7 +1528,7 @@ class _StatsPageState extends State<StatsPage> {
           'total_departures': totalDepartures,
           'average_session_minutes': completedCount == 0
               ? null
-              : (totalSeconds / completedCount / 60).round(),
+              : (completedSeconds / completedCount / 60).round(),
           'longest_session_minutes': (longestSessionSeconds / 60).round(),
         },
         'profile': {
@@ -1644,7 +1549,6 @@ class _StatsPageState extends State<StatsPage> {
         'weekly_session_records': sessionRecords,
       };
 
-      // 좌표, 상세 주소, 이메일, 포인트 등은 AI에 전달하지 않는다.
       final prompt = '''
 너는 STAY의 개인 맞춤형 AI 학습 친구야.
 사용자의 최근 7일 학습 기록을 실제 데이터에 근거해 분석하고,
@@ -1690,17 +1594,12 @@ class _StatsPageState extends State<StatsPage> {
 ${jsonEncode(statsForAi)}
 ''';
 
-      // 4. Gemini 분석: App Check는 main()에서 한 번만 활성화한다.
-      // 등록된 debug secret과 서버 발급 단기 토큰은 서로 다르다.
-      // getToken() 사전 호출 없이 Firebase AI SDK가 요청용 토큰을 발급받게 한다.
       if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) return;
 
       currentStage = 'Gemini 분석';
       String usedModel = _geminiModel;
       String content = '';
       const models = [_geminiModel, 'gemini-3.5-flash-lite'];
-      // 동일하거나 지나치게 비슷한 결과는 저장하지 않고 재생성한다.
-      // 전체 요청당 최대 3회 생성(기존 모델 대체 경로 포함).
       var modelIndex = 0;
       final rejectedFeedbacks = <String>[];
       for (var attempt = 0; attempt < 3; attempt++) {
@@ -1722,7 +1621,6 @@ ${jsonEncode(statsForAi)}
           debugPrint('[STAY_AI] Gemini request: $usedModel, attempt ${attempt + 1}');
           final model = FirebaseAI.googleAI(
             appCheck: FirebaseAppCheck.instance,
-            // 설치된 SDK와 호환되는 일반 App Check 세션 토큰을 사용한다.
           ).generativeModel(
             model: usedModel,
             generationConfig: GenerationConfig(
@@ -1765,8 +1663,6 @@ ${jsonEncode(statsForAi)}
         return;
       }
 
-      // 5. 결과 저장과 1,000P 차감을 하나의 트랜잭션으로 처리
-      // AI 생성이 실패하면 이 단계에 도달하지 않으므로 포인트는 차감되지 않는다.
       currentStage = '피드백 저장 및 포인트 차감';
       final remainingPoints = await firestore.runTransaction<int?>(
             (transaction) async {
@@ -2154,7 +2050,6 @@ class _NeuroChart extends CustomPainter {
           (right - left) * (k - first) / span;
     }
 
-    // 실제 최대 공부 시간에 따라 Y축 자동 조정
     final double maxValue = values.values.isEmpty
         ? 0
         : values.values.reduce(max);
@@ -2171,7 +2066,6 @@ class _NeuroChart extends CustomPainter {
               chartMax;
     }
 
-    // 시간 표시
     String formatMinutes(double value) {
       final int minutes = value.round();
 
@@ -2189,7 +2083,6 @@ class _NeuroChart extends CustomPainter {
       return '${hours}시간 ${remaining}분';
     }
 
-    // 텍스트 출력
     void drawLabel(
         String text,
         double px,
@@ -2220,7 +2113,6 @@ class _NeuroChart extends CustomPainter {
       );
     }
 
-    // Y축 눈금 및 격자
     final grid = Paint()
       ..color = muted.withOpacity(.15)
       ..strokeWidth = 1;
@@ -2248,7 +2140,6 @@ class _NeuroChart extends CustomPainter {
       }
     }
 
-    // X축 눈금
     final ticks = last == 23
         ? <int>[0, 6, 12, 18, 23]
         : last == 7
@@ -2280,7 +2171,6 @@ class _NeuroChart extends CustomPainter {
       );
     }
 
-    // 실제 공부 기록이 있는 항목만 추출
     final valid = keys.where((k) {
       return k >= first &&
           k <= last &&
@@ -2289,8 +2179,6 @@ class _NeuroChart extends CustomPainter {
 
     if (valid.isEmpty) return;
 
-    // 기록이 없는 시간대는 0분으로 처리
-    // 따라서 전체 시간 흐름이 그래프에 표현됨
     final points = List.generate(
       last - first + 1,
           (i) {
@@ -2303,7 +2191,6 @@ class _NeuroChart extends CustomPainter {
       },
     );
 
-    // 그래프 경로
     final line = Path()
       ..moveTo(
         points.first.dx,
@@ -2326,7 +2213,6 @@ class _NeuroChart extends CustomPainter {
       );
     }
 
-    // 그래프 영역 채우기
     final area = Path.from(line)
       ..lineTo(points.last.dx, bottom)
       ..lineTo(points.first.dx, bottom)
@@ -2345,7 +2231,6 @@ class _NeuroChart extends CustomPainter {
         ),
     );
 
-    // 그래프 외곽선
     canvas.drawPath(
       line,
       Paint()
@@ -2364,7 +2249,6 @@ class _NeuroChart extends CustomPainter {
         ..strokeCap = StrokeCap.round,
     );
 
-    // 실제 공부한 기록이 있는 지점만 표시
     for (final k in valid) {
       final point = Offset(
         x(k),
@@ -2387,7 +2271,6 @@ class _NeuroChart extends CustomPainter {
       );
     }
 
-    // 가장 공부 시간이 긴 지점 표시
     final best = valid.reduce(
           (a, b) =>
       values[a]! >= values[b]! ? a : b,
@@ -2423,9 +2306,9 @@ class _NeuroChart extends CustomPainter {
       Paint()..color = surface,
     );
 
-    final badgeX = peak.dx
-        .clamp(left + 30, right - 30)
-        .toDouble();
+    final badgeX = right - left < 60
+        ? (left + right) / 2
+        : peak.dx.clamp(left + 30, right - 30).toDouble();
 
     final badgeY = max(top + 11, peak.dy - 17);
 

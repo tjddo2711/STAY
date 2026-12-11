@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -165,7 +164,6 @@ class _DiaryPageState extends State<DiaryPage> {
         '${weekdays[date.weekday - 1]}';
   }
 
-  // 새 일기 작성
   Future<void> _writeDiary() async {
     if (FirebaseAuth.instance.currentUser == null) {
       _showMessage('로그인이 필요합니다.');
@@ -191,7 +189,6 @@ class _DiaryPageState extends State<DiaryPage> {
     }
   }
 
-  // 기존 일기 열기
   Future<void> _openDiary(
       QueryDocumentSnapshot<Map<String, dynamic>> doc, {
         bool canEdit = false,
@@ -222,7 +219,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 일기 삭제
   Future<void> _deleteDiary(
       QueryDocumentSnapshot<Map<String, dynamic>> doc,
       ) async {
@@ -289,7 +285,6 @@ class _DiaryPageState extends State<DiaryPage> {
     }
   }
 
-  // 상단 제목
 
   Widget _buildHeader() {
     return Padding(
@@ -660,7 +655,6 @@ class _DiaryPageState extends State<DiaryPage> {
   }
 
 
-  // 오늘의 일기 작성 카드
   Widget _buildWriteCard() {
     return Material(
       color: Colors.transparent,
@@ -732,7 +726,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 월 이동
   Widget _buildMonthSelector() {
     final now = DateTime.now();
 
@@ -785,7 +778,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 월간 기록 요약
   Widget _buildSummary(
       List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
       ) {
@@ -859,7 +851,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 일기 카드
   Widget _buildDiaryCard(
       QueryDocumentSnapshot<Map<String, dynamic>> doc,
       ) {
@@ -1055,7 +1046,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 일기가 없을 때
   Widget _buildEmpty() {
     return Container(
       width: double.infinity,
@@ -1102,7 +1092,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // Firebase 실시간 일기 목록
 
   Widget _buildDiaryList() {
     final ref = _diaryRef;
@@ -1226,7 +1215,6 @@ class _DiaryPageState extends State<DiaryPage> {
     );
   }
 
-  // 전체 일기 화면
   @override
   Widget build(BuildContext context) {
     return Scaffold(

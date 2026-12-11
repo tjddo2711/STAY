@@ -36,19 +36,16 @@ class _MapSelectionPageState
 
   NLatLng? selectedLocation;
 
-  static const String _searchEndpoint =
-  String.fromEnvironment('PLACE_SEARCH_URL');
-
   bool _searching = false;
   bool _favoriteBusy = false;
   int _selectionVersion = 0;
+  int _favoriteCheckVersion = 0;
   int _mapTapVersion = 0;
 
   String selectedName = '지도를 탭하여 장소를 선택하세요';
   String selectedAddress = '';
 
   bool isFavorite = false;
-  String? currentFavoriteDocId;
 
   NLatLng _initialCenter =
   const NLatLng(36.6285, 127.4563);
@@ -108,9 +105,6 @@ class _MapSelectionPageState
     super.dispose();
   }
 
-  // ─────────────────────────────
-  // 초기 위치
-  // ─────────────────────────────
 
   Future<void> _initLocation() async {
     try {
@@ -223,9 +217,6 @@ class _MapSelectionPageState
       );
   }
 
-  // ─────────────────────────────
-  // 좌표 및 주소 처리
-  // ─────────────────────────────
 
   bool _validCoordinates(double lat, double lng) {
     return lat.isFinite &&
@@ -288,9 +279,6 @@ class _MapSelectionPageState
     }
   }
 
-  // ─────────────────────────────
-  // 장소 검색
-  // ─────────────────────────────
 
   Future<void> _searchPlace(String query) async {
     final keyword = query.trim();
@@ -302,7 +290,19 @@ class _MapSelectionPageState
     setState(() => _searching = true);
 
     try {
-      final results = await _searchFromServer(keyword);
+      List<Map<String, dynamic>> results;
+      try {
+        results = await _searchFromServer(keyword);
+      } catch (e) {
+        debugPrint('장소 검색 오류: $e');
+        if (!mounted) return;
+        results = await _searchFromGeocoding(keyword);
+        if (results.isEmpty) rethrow;
+      }
+
+      if (results.isEmpty && mounted) {
+        results = await _searchFromGeocoding(keyword);
+      }
 
       if (!mounted) return;
 
@@ -323,9 +323,6 @@ class _MapSelectionPageState
     }
   }
 
-  // ─────────────────────────────
-  // 서버 장소 검색
-  // ─────────────────────────────
 
   Future<List<Map<String, dynamic>>> _searchFromServer(
       String keyword,
@@ -404,9 +401,6 @@ class _MapSelectionPageState
 
     return results;
   }
-  // ─────────────────────────────
-  // 서버 없이 주소 검색
-  // ─────────────────────────────
 
   Future<List<Map<String, dynamic>>>
   _searchFromGeocoding(String keyword) async {
@@ -439,7 +433,6 @@ class _MapSelectionPageState
 
       if (!_validCoordinates(lat, lng)) continue;
 
-      // 국내 주소 검색
       if (lat < 33 ||
           lat > 39 ||
           lng < 124 ||
@@ -461,9 +454,6 @@ class _MapSelectionPageState
     return results;
   }
 
-  // ─────────────────────────────
-  // 검색 결과 목록
-  // ─────────────────────────────
 
   Future<void> _showPlaceList(
       List<Map<String, dynamic>> items,
@@ -668,9 +658,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 장소 선택
-  // ─────────────────────────────
 
   void _onLocationSelected(
       NLatLng latlng,
@@ -688,7 +675,6 @@ class _MapSelectionPageState
       selectedAddress = address;
 
       isFavorite = false;
-      currentFavoriteDocId = null;
 
       _searchController.text = name;
     });
@@ -745,9 +731,6 @@ class _MapSelectionPageState
     }
   }
 
-  // ─────────────────────────────
-  // 즐겨찾기 확인
-  // ─────────────────────────────
 
   Future<void> _checkFavoriteStatus(
       NLatLng latlng,
@@ -757,6 +740,7 @@ class _MapSelectionPageState
     if (ref == null) return;
 
     final version = _selectionVersion;
+    final checkVersion = ++_favoriteCheckVersion;
 
     try {
       final snapshot = await ref
@@ -771,23 +755,18 @@ class _MapSelectionPageState
           .get();
 
       if (!mounted ||
-          version != _selectionVersion) return;
+          version != _selectionVersion ||
+          checkVersion != _favoriteCheckVersion) return;
 
       setState(() {
         isFavorite = snapshot.docs.isNotEmpty;
 
-        currentFavoriteDocId = isFavorite
-            ? snapshot.docs.first.id
-            : null;
       });
     } catch (e) {
       debugPrint('즐겨찾기 확인 실패: $e');
     }
   }
 
-  // ─────────────────────────────
-  // 즐겨찾기 목록
-  // ─────────────────────────────
 
   Future<void> _showFavoriteList() async {
     final ref = _favoriteRef;
@@ -1001,9 +980,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 즐겨찾기 저장 및 삭제
-  // ─────────────────────────────
 
   Future<void> _toggleFavorite() async {
     final location = selectedLocation;
@@ -1016,25 +992,35 @@ class _MapSelectionPageState
     final version = _selectionVersion;
     final name = selectedName;
     final address = selectedAddress;
-    final favoriteId = currentFavoriteDocId;
+    _favoriteCheckVersion++;
 
     setState(() => _favoriteBusy = true);
 
     try {
-      if (isFavorite && favoriteId != null) {
-        await ref.doc(favoriteId).delete();
+      final snapshot = await ref
+          .where('latitude', isEqualTo: location.latitude)
+          .where('longitude', isEqualTo: location.longitude)
+          .get();
+
+      if (!mounted || version != _selectionVersion) return;
+
+      if (snapshot.docs.isNotEmpty) {
+        final batch = FirebaseFirestore.instance.batch();
+        for (final doc in snapshot.docs) {
+          batch.delete(doc.reference);
+        }
+        await batch.commit();
 
         if (!mounted ||
             version != _selectionVersion) return;
 
         setState(() {
           isFavorite = false;
-          currentFavoriteDocId = null;
         });
 
         _showSnackBar('$name 즐겨찾기 해제');
       } else {
-        final doc = await ref.add({
+        await ref.add({
           'location_name': name,
           'address': address,
           'latitude': location.latitude,
@@ -1047,7 +1033,6 @@ class _MapSelectionPageState
 
         setState(() {
           isFavorite = true;
-          currentFavoriteDocId = doc.id;
         });
 
         _showSnackBar('$name 즐겨찾기 저장 완료');
@@ -1058,15 +1043,18 @@ class _MapSelectionPageState
     } finally {
       if (mounted) {
         setState(() => _favoriteBusy = false);
+        final current = selectedLocation;
+        if (version != _selectionVersion && current != null) {
+          await _checkFavoriteStatus(current);
+        }
       }
     }
   }
 
-  // ─────────────────────────────
-  // 장소 이름 수정
-  // ─────────────────────────────
 
   Future<void> _editPlaceNickname() async {
+    if (selectedLocation == null) return;
+    final version = _selectionVersion;
     String nickname = selectedName;
 
     final result = await showDialog<String>(
@@ -1163,6 +1151,7 @@ class _MapSelectionPageState
     );
 
     if (!mounted ||
+        version != _selectionVersion ||
         result == null ||
         result.trim().isEmpty) return;
 
@@ -1174,9 +1163,6 @@ class _MapSelectionPageState
     await _updateMarker();
   }
 
-  // ─────────────────────────────
-  // 선택한 위치 반환
-  // ─────────────────────────────
 
   void _save() {
     if (selectedLocation == null) {
@@ -1194,9 +1180,6 @@ class _MapSelectionPageState
     });
   }
 
-  // ─────────────────────────────
-  // 지도 직접 선택
-  // ─────────────────────────────
 
   Future<void> _selectMapLocation(
       NLatLng latlng,
@@ -1220,9 +1203,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 검색창
-  // ─────────────────────────────
 
   Widget _buildSearchBar() {
     return Container(
@@ -1326,9 +1306,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 현재 위치 버튼
-  // ─────────────────────────────
 
   Widget _buildCurrentLocationButton() {
     return Material(
@@ -1358,9 +1335,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 선택 장소 카드
-  // ─────────────────────────────
 
   Widget _buildSelectedLocationCard() {
     return Container(
@@ -1521,9 +1495,6 @@ class _MapSelectionPageState
     );
   }
 
-  // ─────────────────────────────
-  // 전체 화면
-  // ─────────────────────────────
 
   @override
   Widget build(BuildContext context) {
@@ -1568,7 +1539,6 @@ class _MapSelectionPageState
       )
           : Stack(
         children: [
-          // 네이버 지도
           Positioned.fill(
             child: NaverMap(
               options: NaverMapViewOptions(
@@ -1610,7 +1580,6 @@ class _MapSelectionPageState
             ),
           ),
 
-          // 상단 검색창
           Positioned(
             top: 12,
             left: 16,
@@ -1619,7 +1588,6 @@ class _MapSelectionPageState
             child: _buildSearchBar(),
           ),
 
-          // 현재 위치 버튼
           Positioned(
             top: 82,
             right: 16,
@@ -1628,7 +1596,6 @@ class _MapSelectionPageState
             _buildCurrentLocationButton(),
           ),
 
-          // 선택한 장소
           if (selectedLocation != null)
             Positioned(
               left: 16,

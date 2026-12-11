@@ -34,7 +34,6 @@ import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:flutter/foundation.dart';
 
 
-// 캘린더의 종일 일정은 학습 일정 및 자동 실행 대상에서 제외한다.
 bool _isCalendarSchedule(Map<String, dynamic> data) =>
     data['source'] == 'calendar' || data['calendar_event_id'] != null ||
         data['is_calendar_sync'] == true || data['is_device_calendar'] == true;
@@ -45,9 +44,9 @@ bool _isAllDayCalendarSchedule(Map<String, dynamic> data) {
     final value = data[key];
     if (value == true || value == 1 || value?.toString().toLowerCase() == 'true' || value?.toString() == '1') return true;
   }
-  // 명시적으로 시간 일정으로 저장된 경우는 유지한다.
+
   if (data['is_all_day'] == false || data['all_day'] == false || data['allDay'] == false || data['isAllDay'] == false) return false;
-  // 이전 동기화 문서에는 종일 플래그가 없을 수 있다.
+
   DateTime? parse(dynamic value) {
     if (value is Timestamp) return value.toDate().toLocal();
     if (value is DateTime) return value.toLocal();
@@ -61,8 +60,7 @@ bool _isAllDayCalendarSchedule(Map<String, dynamic> data) {
       end.difference(start).inMinutes >= 1440;
 }
 
-// 기존 캘린더 문서와 새 occurrence 문서를 하나의 일정으로 취급한다.
-// 원본 Firestore 문서는 삭제하지 않으며 실제 문서 ID를 유지한다.
+
 List<Map<String, dynamic>> _uniqueStaySchedules(List<Map<String, dynamic>> rows) {
   DateTime? time(Map<String, dynamic> s, bool end) {
     final v = end ? (s['end_datetime'] ?? s['end_time'] ?? s['endtime'] ?? s['endTime'])
@@ -101,7 +99,7 @@ List<Map<String, dynamic>> _uniqueStaySchedules(List<Map<String, dynamic>> rows)
     final ca = a['calendar_id']?.toString() ?? '';
     final cb = b['calendar_id']?.toString() ?? '';
     if (ia.isNotEmpty && ia == ib && (ca.isEmpty || cb.isEmpty || ca == cb)) return true;
-    // 서로 다른 캘린더 복제본/수동 복제본도 제목과 시간대가 같으면 한 번 표시.
+
     return label(a).isNotEmpty && label(a) == label(b) && ea != null && eb != null &&
         ea.millisecondsSinceEpoch ~/ 60000 == eb.millisecondsSinceEpoch ~/ 60000;
   }
@@ -127,7 +125,6 @@ final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier(ThemeMode.light
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Hot Restart 후에도 카메라의 가로 화면 설정을 초기화한다.
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
   ]);
@@ -136,9 +133,7 @@ void main() async {
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
-  // Firebase 초기화 이후, 다른 Firebase 서비스 사용 전에 한 번만 활성화한다.
-  // 개발용 debug secret은 소스코드에 넣지 않고 --dart-define으로 전달한다.
-  // 서버가 발급하는 단기 App Check 토큰은 SDK가 정상적으로 자동 갱신한다.
+
   try {
     await FirebaseAppCheck.instance.activate(
       androidProvider: kDebugMode
@@ -146,19 +141,14 @@ void main() async {
           : AndroidProvider.playIntegrity,
     );
 
-    await FirebaseAppCheck.instance
-        .setTokenAutoRefreshEnabled(true);
+    await FirebaseAppCheck.instance.setTokenAutoRefreshEnabled(true);
 
-    debugPrint(kDebugMode
-        ? '[STAY_APP_CHECK] Debug provider 설정 완료 (개발용).'
-        : '[STAY_APP_CHECK] Play Integrity 설정 완료 (배포용).');
-  } catch (e) {
-    debugPrint(
-      '[STAY_APP_CHECK] 초기화 실패: ${e.runtimeType}',
-    );
-  }catch (e) {
-    // 토큰이나 인증 관련 비밀값은 로그에 출력하지 않는다.
-    debugPrint('[STAY_APP_CHECK] 초기화 실패: ${e.runtimeType}');
+    debugPrint('Firebase App Check 초기화 완료: '
+        '${kDebugMode ? "Debug (개발용)" : "Play Integrity (배포용)"}');
+  } catch (e, stackTrace) {
+
+    debugPrint('Firebase App Check 초기화 오류: $e');
+    debugPrint('$stackTrace');
   }
 
   await MobileAds.instance.initialize();
@@ -299,11 +289,10 @@ class _SplashCheckScreenState extends State<SplashCheckScreen>
       _isDarkMode = value;
     });
 
-    // 앱 전체 테마 변경
+
     themeModeNotifier.value =
     value ? ThemeMode.dark : ThemeMode.light;
 
-    // 다크모드 설정 저장
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('isDarkMode', value);
   }
@@ -311,13 +300,11 @@ class _SplashCheckScreenState extends State<SplashCheckScreen>
     try {
       final user = FirebaseAuth.instance.currentUser;
 
-      // 1. 로그인이 안 되어 있다면 무조건 로그인 페이지로 이동
       if (user == null) {
         _go(const LoginPage());
         return;
       }
 
-      // 2. 로그인은 되어 있으나 웰컴페이지(온보딩: 이름, 목표)를 완료했는지 확인
       final profileDoc = await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
@@ -327,7 +314,6 @@ class _SplashCheckScreenState extends State<SplashCheckScreen>
 
       final data = profileDoc.data();
 
-      // 프로필 문서가 없거나, 이름 또는 목표가 비어있다면 웰컴 페이지로 이동
       final bool onboardingCompleted = profileDoc.exists &&
           (data?['name']?.toString().trim().isNotEmpty ?? false) &&
           (data?['goal']?.toString().trim().isNotEmpty ?? false);
@@ -335,7 +321,6 @@ class _SplashCheckScreenState extends State<SplashCheckScreen>
       if (!onboardingCompleted) {
         _go(const WelcomePage());
       } else {
-        // 로그인도 되어 있고 웰컴 온보딩까지 완료된 경우에만 메인 페이지(RootScreen)로 이동
         _go(const RootScreen());
       }
     } catch (e) {
@@ -489,7 +474,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         return;
       }
 
-      // 일정 시작 시간 파싱
       final DateTime? startTime = _parseScheduleDateTime(
         schedule['start_datetime'] ?? schedule['start_time'],
         dateStr: schedule['date_str']?.toString(),
@@ -500,11 +484,9 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         return;
       }
 
-      // 시작 30분 전 시간 계산
       final DateTime notificationTime =
       startTime.subtract(const Duration(minutes: 30));
 
-      // 이미 지난 알림은 예약하지 않음
       if (!notificationTime.isAfter(DateTime.now())) {
         debugPrint(
           '🔔 알림 취소: 이미 지난 시간 $notificationTime',
@@ -512,14 +494,12 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         return;
       }
 
-      // 1. 일정 제목 추출
       String title = '일정';
       final dynamic titleValue = schedule['title'] ?? schedule['subject'];
       if (titleValue != null && titleValue.toString().trim().isNotEmpty) {
         title = titleValue.toString().trim();
       }
 
-      // 2. 선택된 장소명 추출 (다양한 장소 키값 대응)
       String location = '';
       final dynamic locValue = schedule['place_name'] ??
           schedule['location_name'] ??
@@ -532,19 +512,15 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         location = locValue.toString().trim();
       }
 
-      // 3. 시간 포맷팅 (예: 14:30)
       final String startText = DateFormat('HH:mm').format(startTime);
 
-      // 4. 알림 메시지 본문 구성
       final String notificationTitle = '[30분 전] $title';
       final String notificationBody = location.isNotEmpty
           ? '시간: $startText\n장소: $location'
           : '시간: $startText';
 
-      // 일정 ID 기반 알림 고유 ID 생성 (32비트 정수 범위 내)
       final int notificationId = scheduleId.hashCode.abs() % 2147483647;
 
-      // 안드로이드 알림 세부 설정
       const NotificationDetails notificationDetails = NotificationDetails(
         android: AndroidNotificationDetails(
           'schedule_reminder',
@@ -553,7 +529,7 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
           importance: Importance.max,
           priority: Priority.high,
           icon: 'ic_notification',
-          styleInformation: BigTextStyleInformation(''), // 줄바꿈 텍스트 전체 표시
+          styleInformation: BigTextStyleInformation(''),
           showWhen: true,
         ),
         iOS: DarwinNotificationDetails(
@@ -563,13 +539,11 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         ),
       );
 
-      // DateTime → local TZDateTime 변환
       final tz.TZDateTime scheduledDate = tz.TZDateTime.from(
         notificationTime,
         tz.local,
       );
 
-      // 기존 동일 알림 ID 예약 취소 후 재등록
       await _notifications.cancel(notificationId);
 
       await _notifications.zonedSchedule(
@@ -617,13 +591,11 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
 
     await _notifications.initialize(settings);
 
-    // Android 13+
     await _notifications
         .resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>()
         ?.requestNotificationsPermission();
 
-    // iOS
     await _notifications
         .resolvePlatformSpecificImplementation<
         IOSFlutterLocalNotificationsPlugin>()
@@ -638,7 +610,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
       double? targetLat,
       double? targetLng,
       ) async {
-    // 지정 장소가 없는 일정이면 위치 제한 없음
     if (targetLat == null || targetLng == null) {
       return true;
     }
@@ -668,7 +639,7 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         desiredAccuracy: LocationAccuracy.high,
       );
 
-      const double allowedDistance = 100.0; // 100m 이내를 같은 장소로 판단
+      const double allowedDistance = 100.0;
 
       final distance = Geolocator.distanceBetween(
         position.latitude,
@@ -690,7 +661,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('❌ 위치 확인 오류: $e');
 
-      // 위치 확인에 실패했으면 타이머를 실행하지 않음
       return false;
     }
   }
@@ -768,9 +738,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
       final String status =
           data['status']?.toString().toLowerCase().trim() ?? '';
 
-      // ============================================================
-      // 이미 타이머가 한 번 실행된 일정
-      // ============================================================
       if (status == 'timer_started' ||
           status == 'completed' ||
           status == 'cancelled' ||
@@ -788,9 +755,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         continue;
       }
 
-      // ============================================================
-      // 한 번 포기한 일정
-      // ============================================================
       final String giveUpReason =
           data['give_up_reason']?.toString().trim() ?? '';
 
@@ -805,9 +769,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         continue;
       }
 
-      // ============================================================
-      // 날짜 확인
-      // ============================================================
       final String dateStr =
           data['date_str']?.toString() ??
               data['dateStr']?.toString() ??
@@ -835,9 +796,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         }
       }
 
-      // ============================================================
-      // 시작 시간
-      // ============================================================
       final dynamic startValue =
           data['start_datetime'] ??
               data['start_time'] ??
@@ -860,9 +818,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         continue;
       }
 
-      // ============================================================
-      // 종료 시간
-      // ============================================================
       final dynamic endValue =
           data['end_datetime'] ??
               data['end_time'] ??
@@ -888,9 +843,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         continue;
       }
 
-      // ============================================================
-      // 장소
-      // ============================================================
       double? readCoordinate(dynamic value) {
         if (value == null) return null;
 
@@ -925,7 +877,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
               readCoordinate(data['gpsLng']) ??
               readCoordinate(data['longitude']);
 
-      // 장소 미지정이면 자동 실행하지 않음
       if (lat == null || lng == null) {
         debugPrint(
           '⏭️ 장소 미지정 → 자동 실행하지 않음\n'
@@ -934,9 +885,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         continue;
       }
 
-      // ============================================================
-      // 공부 시간
-      // ============================================================
       int duration = 0;
 
       if (endTime != null) {
@@ -957,9 +905,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         duration = 60;
       }
 
-      // ============================================================
-      // 강제모드
-      // ============================================================
       final bool forceMode =
           data['force'] == true ||
               data['forceMode'] == true ||
@@ -984,10 +929,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
       debugPrint('longitude  : $lng');
       debugPrint('======================================');
 
-      // ============================================================
-      // ★ 중요: ㅡㅡㅡ 처리를 없애고 상태를 timer_started로 기록하여
-      // 이후 회색빛 처리 및 터치 방지(UI 연동)가 가능하도록 함
-      // ============================================================
       _triggeredSchedules.add(scheduleId);
 
       try {
@@ -1097,7 +1038,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
 
     final uid = user.uid;
 
-    // 장소 좌표 변환 (장소 정보가 없거나 비어있을 경우 현재 위치를 기본값으로 처리)
     double? latitude;
     double? longitude;
     String placeName = location["name"]?.toString().trim() ?? "";
@@ -1160,18 +1100,14 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
       "title": subject,
       "subject": subject,
 
-      // 장소
       "place_name": placeName,
       "place_address": placeAddress,
 
-      // 장소 좌표
       "place_lat": latitude,
       "place_lng": longitude,
 
-      // 목표 공부시간
       "target_minutes": duration,
 
-      // 일정 시간
       "start_datetime": Timestamp.fromDate(startTime),
       "end_datetime": Timestamp.fromDate(
         startTime.add(
@@ -1179,7 +1115,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         ),
       ),
 
-      // 강제모드
       "force": false,
 
       "created_at": FieldValue.serverTimestamp(),
@@ -1224,7 +1159,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
 
       _cachedSchedules = schedules;
 
-      // 🔔 새로운 일정 목록이 들어올 때마다 30분 전 알림 자동 예약
       for (final schedule in schedules) {
         _schedule30MinuteNotification(schedule);
       }
@@ -1392,7 +1326,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
       resizeToAvoidBottomInset: false,
       extendBody: false,
 
-      // 기존 bgColor → 테마에 따라 변경
       backgroundColor: screenBackground,
 
       body: IndexedStack(index: _selectedIndex, children: [
@@ -1404,12 +1337,10 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
         top: false,
         child: Container(
           decoration: BoxDecoration(
-            // 기존 Colors.white → navigationBackground
             color: navigationBackground,
             border: Border(top: BorderSide(color: isDark ? Colors.white12 : const Color(0xFFEDF0F2))),
           ),
           child: BottomAppBar(
-            // 기존 Colors.white → navigationBackground
             color: navigationBackground,
             elevation: 0,
             padding: EdgeInsets.zero,
@@ -1572,7 +1503,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final PageController _studyPager = PageController();
   Timer? _scheduleRefreshTimer;
   Timer? _timelineClockTimer;
-  // 홈의 오늘 일정은 삼성 캘린더 원본을 우선 사용한다.
   final DeviceCalendarPlugin _homeCalendarPlugin = DeviceCalendarPlugin();
   Timer? _homeCalendarTimer;
   bool _homeCalendarBusy = false;
@@ -1616,8 +1546,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _initAttendance();
     _scheduleRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) { if (mounted) { setState(() {}); _refreshAttendance(); } });
 
-    // 종료 시각을 넘긴 순간에만 화면을 다시 그린다.
-    // 기존 출석 확인 주기와 삼성 캘린더 동기화 주기는 유지한다.
     var previousTime = DateTime.now();
     _timelineClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
@@ -1715,7 +1643,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         schedule['lat'] = lat;
         schedule['lng'] = lng;
 
-        // 장소명도 하나의 필드로 통일
         schedule['place_name'] =
         data['place_name']?.toString().trim().isNotEmpty == true
             ? data['place_name']
@@ -1768,8 +1695,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  // 조회 결과만 화면에 반영한다. 기존 Firestore 문서를 삭제하거나
-  // 학습 완료 상태, GPS 설정 등을 덮어쓰지 않는다.
   Future<void> _refreshHomeCalendar() async {
     if (!mounted || !_homeCalendarForeground) return;
     if (_homeCalendarBusy) {
@@ -1803,7 +1728,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final days = <DateTime>{
         for (int i = -1; i < 30; i++) DateTime(today.year, today.month, today.day + i),
         selected,
-        // 기존 다음 학습에 포함되던 먼 날짜도 최신 원본으로 확인한다.
         for (final row in _allSchedules)
           if (_isCalendarSchedule(row) && _homeStart(row) != null &&
               !_homeStart(row)!.isBefore(horizon) && !_closed(row))
@@ -1929,7 +1853,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  // 기존 호출부와 호환되는 캘린더 새로고침 진입점.
   Future<void> _loadSamsungCalendar() => _refreshHomeCalendar();
 
   Color _scheduleColor(dynamic value) {
@@ -1979,8 +1902,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }) async {
     if (!mounted) return;
 
-    // 학습 시작 버튼은 일정의 실제 진행 시간에만 허용한다.
-    // UI 비활성화와 별개로 함수 진입 시에도 검사해 우회 실행을 막는다.
     if (startNow && !_isScheduleInProgress(schedule)) {
       _showScheduleStartBlockedMessage(schedule);
       return;
@@ -1991,10 +1912,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     if (scheduleId.isEmpty) return;
 
-    // ============================================================
-    // 이미 포기/실패/취소한 일정인지 먼저 확인
-    // → 한 번 포기한 일정은 다시 TimerPage로 보내지 않음
-    // ============================================================
 
     try {
       final user = FirebaseAuth.instance.currentUser;
@@ -2002,9 +1919,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (user != null) {
         final firestore = FirebaseFirestore.instance;
 
-        // ----------------------------------------------------------
-        // 1. schedules 문서 상태 확인
-        // ----------------------------------------------------------
 
         final scheduleDoc = await firestore
             .collection('users')
@@ -2057,9 +1971,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         }
 
-        // ----------------------------------------------------------
-        // 2. study_sessions에도 이미 실패 기록이 있는지 확인
-        // ----------------------------------------------------------
 
         final sessionDoc = await firestore
             .collection('users')
@@ -2158,9 +2069,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           schedule['place_address']?.toString().trim() ?? '';
     }
 
-    // ============================================================
-    // Firestore에서 최신 장소 정보 확인
-    // ============================================================
 
     try {
       final user = FirebaseAuth.instance.currentUser;
@@ -2245,13 +2153,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       debugPrint('Firestore 일정 조회 오류: $e');
     }
 
-    // ============================================================
-    // [수정 핵심]
-    // 1. startNow가 true인 경우 (시작하기 버튼 클릭 시):
-    //    장소가 없으면 장소 선택창을 띄우고, 장소 지정 후 타이머 화면으로 바로 이동
-    // 2. startNow가 false인 경우 (일정 항목 클릭 시):
-    //    타이머 시작 없이 장소를 변경/지정할 수 있는 맵 모달/페이지 팝업
-    // ============================================================
 
     if (!startNow) {
       if (!mounted) return;
@@ -2283,7 +2184,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             const Color(0xFF35B7E6).value;
       }
 
-      // 일정 클릭 시 바로 장소 지정/변경 지도 화면 오픈
       final dynamic result = await Navigator.push(
         context,
         MaterialPageRoute(
@@ -2392,15 +2292,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           );
         }
       }
-      // 단순히 일정을 눌렀을 때는 장소만 수정하고 함수 종료 (타이머 실행 X)
       return;
     }
 
-    // ============================================================
-    // startNow == true (시작하기 눌렀을 때 실행)
-    // ============================================================
 
-    // 장소가 지정되어 있지 않다면 장소 지정 팝업 진행 후 바로 타이머 시작
     if (placeLat == null || placeLng == null) {
       if (!mounted) return;
 
@@ -2564,11 +2459,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     }
 
-    // 장소 지정이 정상적으로 완료되었거나 이미 지정된 상태에서 시작하기 버튼 누름 -> TimerPage 오픈
     if (placeLat == null || placeLng == null) return;
 
-    // 장소 선택 등 비동기 작업을 진행하는 동안 일정 시간이 지났을 수 있으므로
-    // TimerPage로 이동하기 직전에 한 번 더 확인한다.
     if (!_isScheduleInProgress(schedule)) {
       _showScheduleStartBlockedMessage(schedule);
       return;
@@ -2699,17 +2591,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-//하단 리스트
-//하단 리스트
-// _buildScheduleTimeline 함수 전체 교체
 
-// 날짜별 스케줄 타임라인 빌더
   Future<void> _deleteScheduleImmediately(String scheduleId) async {
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) return;
 
-      // 1. 삭제하려는 일정이 '삼성 캘린더' 등 외부 캘린더에서 연동된 일정인지 확인합니다.
       final targetSchedule = _allSchedules.firstWhere(
             (item) => item['doc_id']?.toString() == scheduleId,
         orElse: () => {},
@@ -2717,10 +2604,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
       final String source = targetSchedule['source'] ?? '';
 
-      // 2. 외부 캘린더 일정인 경우 앱 내 삭제를 막고 삼성 캘린더에서 지우도록 안내 팝업을 띄웁니다.
       if (source == 'calendar') {
         if (mounted) {
-          // UI 강제 리프레시(스와이프 슬라이드 복구용)
           setState(() {});
 
           showDialog(
@@ -2750,10 +2635,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             },
           );
         }
-        return; // 파이어스토어 및 로컬 삭제 로직 실행 중단
+        return;
       }
 
-      // 3. 일반 앱 내 생성 일정인 경우 정상적으로 파이어스토어에서 삭제합니다.
       await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
@@ -2809,7 +2693,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   DateTime? _homeStart(Map<String, dynamic> s) => _parseScheduleDateTime(s['start_datetime'] ?? s['start_time'] ?? s['starttime'], dateStr: (s['date_str'] ?? s['dateStr'])?.toString());
   DateTime? _homeEnd(Map<String, dynamic> s) => _parseScheduleDateTime(s['end_datetime'] ?? s['end_time'] ?? s['endtime'], dateStr: (s['date_str'] ?? s['dateStr'])?.toString()) ?? _homeStart(s)?.add(Duration(minutes: _getDurationMinutes(s)));
 
-  // 현재 시간이 일정 시작 시각 이상이고 종료 시각 미만일 때만 학습을 시작한다.
   bool _isScheduleInProgress(Map<String, dynamic> schedule, {DateTime? referenceTime}) {
     final start = _homeStart(schedule);
     final end = _homeEnd(schedule);
@@ -2848,7 +2731,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final subject = s['subject']?.toString().trim() ?? '';
     return subject.isNotEmpty ? subject : '학습';
   }
-  // 제목 자체에 시작 시간 형식이 포함된 경우, 화면에서만 중복 표기를 피한다.
   bool _hasLeadingScheduleTime(String title) {
     return RegExp(r'^\s*(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)')
         .hasMatch(title);
@@ -2886,12 +2768,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final cachedDates =
         _homeCalendarDate?.split('|') ?? <String>[];
 
-    // 해당 날짜의 삼성 캘린더 조회 결과가 없으면
-    // Firestore에 저장된 일정 사용
     if (_homeCalendarUid != uid ||
         !cachedDates.contains(todayKey) ||
         !cachedDates.contains(dateKey)) {
-      // 날짜 전환 중에는 예전 캘린더 복제본을 먼저 노출하지 않는다.
       final fallback = _homeCalendarPermissionGranted && _homeCalendarBusy
           ? stored.where((s) => !_isCalendarSchedule(s)).toList()
           : stored;
@@ -2913,7 +2792,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return !complete && !verified.contains(cid);
     }).toList();
 
-    // 선택한 날짜의 삼성 캘린더 일정만 가져오기
     final liveEvents = _homeLiveCalendar.where((event) {
       final start = _homeStart(event);
 
@@ -2967,7 +2845,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         current['doc_id'] = old['doc_id'];
       }
 
-      // 기존에 직접 지정한 장소 정보 유지
       if (old['place_cleared'] == true) {
         current['place_name'] = '';
         current['location_name'] = '';
@@ -3011,35 +2888,82 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _duration(int minutes) => '${minutes ~/ 60 > 0 ? '${minutes ~/ 60}시간' : ''}${minutes % 60 > 0 ? ' ${minutes % 60}분' : ''}'.trim();
   Widget _todayStudy(String uid, Color ink, Color muted) {
     final date = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    final planned = _todaySchedules().where((s)=>!['cancelled','deleted'].contains(s['status']?.toString().toLowerCase())).fold<int>(0,(sum,s){final a=_homeStart(s); final b=_homeEnd(s); final m=a!=null&&b!=null?b.difference(a).inMinutes:0; return sum+(m>0?m:0);});
-    return StreamBuilder<QuerySnapshot<Map<String,dynamic>>>(
-        stream: FirebaseFirestore.instance.collection('users').doc(uid).collection('study_sessions').where('date',isEqualTo:date).snapshots(),
-        builder:(context,snapshot){
-          int seconds=0;
-          for(final doc in snapshot.data?.docs ?? <QueryDocumentSnapshot<Map<String,dynamic>>>[]){
-            final d=doc.data();
-            if ((d['is_success']==true)==(d['is_failed']==true)) continue;
-            final raw=num.tryParse('${d['study_seconds'] ?? ''}');
-            final minutes=num.tryParse('${d['study_minutes'] ?? 0}')??0;
-            final value=raw!=null&&raw>0?raw:minutes*60;
-            if(value.isFinite&&value>0) seconds+=value.toInt();
-          }
-          final ready=snapshot.hasData&&!snapshot.hasError;
-          final ratio=planned>0?seconds/(planned*60):0.0;
-          final clock=[seconds~/3600,(seconds~/60)%60,seconds%60].map((v)=>v.toString().padLeft(2,'0')).join(' : ');
-          return Padding(padding:const EdgeInsets.symmetric(vertical:24),child:Column(children:[
-            Text('오늘의 학습시간',style:TextStyle(color:muted,fontSize:14)),
-            const SizedBox(height:12),
-            FittedBox(fit:BoxFit.scaleDown,child:Text(ready?clock:'-- : -- : --',style:TextStyle(color:ink,fontSize:42,fontWeight:FontWeight.w500))),
-            const SizedBox(height:12),
-            Wrap(alignment:WrapAlignment.center,spacing:10,children:[Text(ready&&planned>0?'목표 달성률 ${(ratio*100).round()}%':'목표 달성률 --',style:const TextStyle(color:pointColor,fontSize:13)),Text(planned>0?'목표 ${_duration(planned)}':'목표 일정 없음',style:TextStyle(color:muted,fontSize:13))]),
-            const SizedBox(height:12),
-            Padding(padding:const EdgeInsets.symmetric(horizontal:24),child:ClipRRect(borderRadius:BorderRadius.circular(8),child:LinearProgressIndicator(value:ready?ratio.clamp(0.0,1.0).toDouble():0,minHeight:5,color:pointColor,backgroundColor:pointColor.withOpacity(.12)))),
-            if(snapshot.hasError) Text('학습 기록을 불러오지 못했습니다.',style:TextStyle(color:muted,fontSize:12)),
-          ]));
-        });
+    final scheduledMinutes = _todaySchedules().where((s)=>!['cancelled','deleted'].contains(s['status']?.toString().toLowerCase())).fold<int>(0,(sum,s){final a=_homeStart(s); final b=_homeEnd(s); final m=a!=null&&b!=null?b.difference(a).inMinutes:0; return sum+(m>0?m:0);});
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      key: ValueKey('daily-goal-$uid'),
+      stream: _profileStream,
+      builder: (context, goalSnapshot) {
+        final profile = goalSnapshot.data?.data();
+        final savedGoal = num.tryParse('${profile?['daily_goal_minutes'] ?? ''}');
+        final planned = profile?['daily_goal_date'] == date &&
+            savedGoal != null && savedGoal.isFinite &&
+            savedGoal >= 5 && savedGoal <= 1440
+            ? savedGoal.toInt()
+            : scheduledMinutes;
+        return StreamBuilder<QuerySnapshot<Map<String,dynamic>>>(
+            stream: FirebaseFirestore.instance.collection('users').doc(uid).collection('study_sessions').where('date',isEqualTo:date).snapshots(),
+            builder:(context,snapshot){
+              int seconds=0;
+              for(final doc in snapshot.data?.docs ?? <QueryDocumentSnapshot<Map<String,dynamic>>>[]){
+                final d=doc.data();
+                if ((d['is_success']==true)==(d['is_failed']==true)) continue;
+                final raw=num.tryParse('${d['study_seconds'] ?? ''}');
+                final minutes=num.tryParse('${d['study_minutes'] ?? 0}')??0;
+                final value=raw!=null&&raw>0?raw:minutes*60;
+                if(value.isFinite&&value>0) seconds+=value.toInt();
+              }
+              final ready=snapshot.hasData&&!snapshot.hasError;
+              final ratio=planned>0?seconds/(planned*60):0.0;
+              final clock=[seconds~/3600,(seconds~/60)%60,seconds%60].map((v)=>v.toString().padLeft(2,'0')).join(' : ');
+              return Padding(padding:const EdgeInsets.symmetric(vertical:24),child:Column(children:[
+                Text('오늘의 학습시간',style:TextStyle(color:muted,fontSize:14)),
+                const SizedBox(height:12),
+                InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => _editDailyGoal(uid, date, planned),
+                  child: FittedBox(fit:BoxFit.scaleDown,child:Text(ready?clock:'-- : -- : --',style:TextStyle(color:ink,fontSize:42,fontWeight:FontWeight.w500))),
+                ),
+                const SizedBox(height:12),
+                Wrap(alignment:WrapAlignment.center,spacing:10,children:[Text(ready&&planned>0?'목표 달성률 ${(ratio*100).round()}%':'목표 달성률 --',style:const TextStyle(color:pointColor,fontSize:13)),Text(planned>0?'목표 ${_duration(planned)}':'목표 일정 없음',style:TextStyle(color:muted,fontSize:13))]),
+                const SizedBox(height:12),
+                Padding(padding:const EdgeInsets.symmetric(horizontal:24),child:ClipRRect(borderRadius:BorderRadius.circular(8),child:LinearProgressIndicator(value:ready?ratio.clamp(0.0,1.0).toDouble():0,minHeight:5,color:pointColor,backgroundColor:pointColor.withOpacity(.12)))),
+                if(snapshot.hasError) Text('학습 기록을 불러오지 못했습니다.',style:TextStyle(color:muted,fontSize:12)),
+              ]));
+            });
+      },
+    );
   }
 
+  bool _dailyGoalDialogOpen = false;
+
+  Future<void> _editDailyGoal(String uid, String date, int planned) async {
+    if (!mounted || _dailyGoalDialogOpen) return;
+    _dailyGoalDialogOpen = true;
+    try {
+      final selected = await showDialog<int>(
+        context: context,
+        builder: (_) => _DailyGoalDialog(initialMinutes: planned),
+      );
+      if (selected == null || !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid) return;
+      await FirebaseFirestore.instance
+          .collection('users').doc(uid)
+          .collection('user_profile').doc('current')
+          .set({
+        'daily_goal_date': date,
+        'daily_goal_minutes': selected,
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('목표 저장 실패: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('목표 저장 실패')),
+        );
+      }
+    } finally {
+      _dailyGoalDialogOpen = false;
+    }
+  }
 
   List<Map<String, dynamic>> _upcomingHomeSchedules() {
     final now = DateTime.now();
@@ -3153,14 +3077,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ? '학습 시작하기'
                     : '시작 시간에 이용 가능';
 
-                // 상단 날짜 표시
                 final dateText = DateUtils.isSameDay(a, b)
                     ? DateFormat('M/d').format(a)
                     : '${DateFormat('M/d').format(a)} – '
                     '${DateFormat('M/d').format(b)}';
 
-                // 제목에 시간이 이미 있으면 원본 제목은 유지하고
-                // 실제 시작 시각은 상단의 작은 글씨로 표시한다.
                 final startTimeText = DateFormat('HH:mm').format(a);
                 final scheduleTitle = _title(s);
                 final hasLeadingTime = _hasLeadingScheduleTime(scheduleTitle);
@@ -3177,7 +3098,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
 
-                      // 상단 날짜 및 예정 학습시간
                       Row(
                         children: [
                           const Icon(
@@ -3211,7 +3131,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       ),
 
 
-                      // 시작 시간 + 제목
                       Expanded(
                         child: Align(
                           alignment: Alignment.centerLeft,
@@ -3230,7 +3149,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                       ),
 
-                      // 장소
                       InkWell(
                         onTap: () => _navigateToTimer(
                           s,
@@ -3263,7 +3181,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
                       const SizedBox(height: 16),
 
-                      // 학습 시작 버튼
                       SizedBox(
                         width: double.infinity,
                         height: 49,
@@ -3309,11 +3226,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
 
-  // 오늘의 일정 화면 전용: 종료 시각이 지나면 체크 표시한다.
-  // 학습 성공 여부나 Firestore의 status는 변경하지 않는다.
   bool _timelineDone(Map<String, dynamic> schedule, DateTime now) {
     final end = _homeEnd(schedule);
     return _done(schedule) || (end != null && !now.isBefore(end));
+  }
+
+  String _timelineTitle(Map<String, dynamic> schedule) {
+    final title = _title(schedule);
+    final start = _homeStart(schedule);
+    if (start == null) return title;
+
+    final match = RegExp(r'^\s*([01]?\d|2[0-3]):([0-5]\d)(?!\d)')
+        .firstMatch(title);
+    if (match == null ||
+        int.tryParse(match.group(1)!) != start.hour ||
+        int.tryParse(match.group(2)!) != start.minute) {
+      return title;
+    }
+
+    final displayTitle = title.substring(match.end).trimLeft();
+    return displayTitle.isEmpty ? '학습' : displayTitle;
   }
 
   Widget _todayTimeline(Color ink, Color muted) {
@@ -3364,10 +3296,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         displayDate.day + offset,
       );
 
-      // 오늘 이전 날짜로는 이동하지 않음
       if (nextDate.isBefore(today)) return;
 
-      // 날짜 변경 시 목록 높이가 줄어도 현재 세로 스크롤 위치를 보존한다.
       final scroll = _homeScrollController.hasClients
           ? _homeScrollController.position : null;
       final minimum = scroll != null && scroll.hasContentDimensions
@@ -3415,10 +3345,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
 
-          // =========================================
-          // 상단 날짜 및 완료 횟수
-          // 애니메이션 없이 즉시 변경
-          // =========================================
           Row(
             children: [
               Expanded(
@@ -3446,9 +3372,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
           const SizedBox(height: 12),
 
-          // =========================================
-          // 일정 목록에만 슬라이드 효과 적용
-          // =========================================
           ClipRect(
             child: AnimatedSwitcher(
               duration:
@@ -3521,7 +3444,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
                 children: [
 
-                  // 일정이 없을 경우
                   if (schedules.isEmpty)
                     Padding(
                       padding: const EdgeInsets.all(20),
@@ -3538,7 +3460,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       ),
                     ),
 
-                  // 일정 목록
                   for (
                   int i = 0;
                   i < schedules.length;
@@ -3559,52 +3480,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       child: Row(
                         children: [
 
-                          // 제목에 시간이 없을 때는 기존 왼쪽 시간 표시를 유지한다.
-                          if (!_hasLeadingScheduleTime(_title(schedules[i])))
-                            SizedBox(
-                              width: 54,
-                              child: Text(
-                                DateFormat('HH:mm').format(
-                                  _homeStart(schedules[i])!,
-                                ),
-                                style: TextStyle(
-                                  color: (
-                                      _timelineDone(
-                                        schedules[i],
-                                        now,
-                                      ) ||
-                                          _closed(schedules[i])
-                                  )
-                                      ? muted
-                                      : pointColor,
-
-                                  fontSize: 13,
-                                  fontWeight:
-                                  FontWeight.w500,
-                                ),
+                          SizedBox(
+                            width: 54,
+                            child: Text(
+                              DateFormat('HH:mm').format(
+                                _homeStart(schedules[i])!,
+                              ),
+                              style: TextStyle(
+                                color: (_timelineDone(schedules[i], now) ||
+                                    _closed(schedules[i]))
+                                    ? muted
+                                    : pointColor,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
                               ),
                             ),
+                          ),
 
-                          // 일정 제목 및 장소
                           Expanded(
                             child: Column(
                               crossAxisAlignment:
                               CrossAxisAlignment.start,
 
                               children: [
-                                if (_hasLeadingScheduleTime(_title(schedules[i]))) ...[
-                                  Text(
-                                    DateFormat('HH:mm').format(_homeStart(schedules[i])!),
-                                    style: TextStyle(
-                                      color: muted,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                ],
                                 Text(
-                                  _title(schedules[i]),
+                                  _timelineTitle(schedules[i]),
                                   style: TextStyle(
                                     color: ink,
                                     fontSize: 15,
@@ -3628,7 +3528,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
                           const SizedBox(width: 8),
 
-                          // 일정 완료 체크 표시
                           Icon(
                             _timelineDone(
                               schedules[i],
@@ -3706,4 +3605,138 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+}
+
+class _DailyGoalDialog extends StatefulWidget {
+  const _DailyGoalDialog({required this.initialMinutes});
+
+  final int initialMinutes;
+
+  @override
+  State<_DailyGoalDialog> createState() => _DailyGoalDialogState();
+}
+
+class _DailyGoalDialogState extends State<_DailyGoalDialog> {
+  late int hours;
+  late int minutes;
+  late final FixedExtentScrollController hourController;
+  late final FixedExtentScrollController minuteController;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = (widget.initialMinutes > 0 ? widget.initialMinutes : 240)
+        .clamp(5, 1440).toInt();
+    hours = initial ~/ 60;
+    minutes = (initial % 60) ~/ 5 * 5;
+    hourController = FixedExtentScrollController(initialItem: hours);
+    minuteController = FixedExtentScrollController(initialItem: minutes ~/ 5);
+  }
+
+  @override
+  void dispose() {
+    hourController.dispose();
+    minuteController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final background = isDark ? const Color(0xFF1E1E1E) : Colors.white;
+    final textColor = isDark ? Colors.white : const Color(0xFF435563);
+    final subColor = isDark ? Colors.white54 : const Color(0xFF9AA5AE);
+    final total = hours * 60 + minutes;
+
+    Widget picker({required FixedExtentScrollController controller,
+      required int count, required int multiplier, required int selected,
+      required String unit, required ValueChanged<int> onChanged}) {
+      return CupertinoPicker(
+        scrollController: controller,
+        itemExtent: 48,
+        diameterRatio: 1.4,
+        magnification: 1.1,
+        useMagnifier: true,
+        selectionOverlay: Container(
+          decoration: BoxDecoration(
+            color: pointColor.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+        onSelectedItemChanged: onChanged,
+        children: List.generate(count, (i) => Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              '${(i * multiplier).toString().padLeft(2, '0')} $unit',
+              style: TextStyle(
+                fontSize: 23,
+                fontWeight: FontWeight.w500,
+                color: selected == i * multiplier ? pointColor : subColor,
+              ),
+            ),
+          ),
+        )),
+      );
+    }
+
+    return Dialog(
+      backgroundColor: background,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 30),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('오늘의 목표시간', style: TextStyle(
+                fontSize: 21, fontWeight: FontWeight.w700, color: textColor,
+              )),
+              const SizedBox(height: 8),
+              Text('오늘 얼마나 공부할 계획인가요?',
+                  style: TextStyle(fontSize: 13, color: subColor)),
+              const SizedBox(height: 22),
+              Divider(height: 1, color: isDark ? Colors.white12 : const Color(0xFFEDF0F2)),
+              const SizedBox(height: 12),
+              SizedBox(height: 156, child: Row(children: [
+                Expanded(child: picker(controller: hourController,
+                    count: 25, multiplier: 1, selected: hours, unit: '시간',
+                    onChanged: (i) => setState(() => hours = i))),
+                const SizedBox(width: 12),
+                Expanded(child: picker(controller: minuteController,
+                    count: 12, multiplier: 5, selected: minutes, unit: '분',
+                    onChanged: (i) => setState(() => minutes = i * 5))),
+              ])),
+              const SizedBox(height: 22),
+              Row(children: [
+                Expanded(child: SizedBox(height: 48, child: OutlinedButton(
+                  onPressed: () => Navigator.pop(context),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: subColor,
+                    side: BorderSide(color: isDark ? Colors.white24 : const Color(0xFFE3E9ED)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: const Text('취소', style: TextStyle(fontSize: 15)),
+                ))),
+                const SizedBox(width: 10),
+                Expanded(child: SizedBox(height: 48, child: FilledButton(
+                  onPressed: total >= 5 && total <= 1440
+                      ? () => Navigator.pop(context, total) : null,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: pointColor,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: const Text('저장', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                ))),
+              ]),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

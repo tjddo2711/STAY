@@ -1,4 +1,3 @@
-
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -10,10 +9,6 @@ const Color subBlue = Color(0xFF0284C7);
 
 class AppDrawer extends StatelessWidget {
   const AppDrawer({super.key});
-
-  // =====================================================
-  // 테마 색상
-  // =====================================================
 
   bool _isDark(BuildContext context) {
     return Theme.of(context).brightness == Brightness.dark;
@@ -49,11 +44,6 @@ class AppDrawer extends StatelessWidget {
         : const Color(0xFFEAF7FF);
   }
 
-  // =====================================================
-  // 페이지 이동
-  // =====================================================
-
-
   void _openPage(BuildContext context, Widget page) {
     Navigator.of(context).push(
       MaterialPageRoute(
@@ -61,10 +51,6 @@ class AppDrawer extends StatelessWidget {
       ),
     );
   }
-
-  // =====================================================
-  // 상단 로고 및 닫기 버튼
-  // =====================================================
 
   Widget _buildTopBar(BuildContext context) {
     return Padding(
@@ -105,11 +91,6 @@ class AppDrawer extends StatelessWidget {
       ),
     );
   }
-
-  // =====================================================
-  // 사용자 프로필 카드
-  // =====================================================
-
 
   Widget _buildProfileCard(
       BuildContext context,
@@ -197,10 +178,6 @@ class AppDrawer extends StatelessWidget {
     );
   }
 
-  // =====================================================
-  // 메뉴 구분 제목
-  // =====================================================
-
   Widget _buildSectionTitle(
       BuildContext context,
       String title,
@@ -222,10 +199,6 @@ class AppDrawer extends StatelessWidget {
       ),
     );
   }
-
-  // =====================================================
-  // 개별 메뉴
-  // =====================================================
 
   Widget _drawerItem(
       BuildContext context,
@@ -295,10 +268,6 @@ class AppDrawer extends StatelessWidget {
       ),
     );
   }
-
-  // =====================================================
-  // 도움말 팝업
-  // =====================================================
 
   void _showHelp(BuildContext context) {
     showDialog<void>(
@@ -489,10 +458,6 @@ class AppDrawer extends StatelessWidget {
     );
   }
 
-  // =====================================================
-  // 하단 앱 버전
-  // =====================================================
-
   Widget _buildFooter(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(
@@ -535,10 +500,6 @@ class AppDrawer extends StatelessWidget {
       ),
     );
   }
-
-  // =====================================================
-  // 전체 메뉴 구성
-  // =====================================================
 
   Widget _buildDrawerContent(
       BuildContext context, {
@@ -644,10 +605,6 @@ class AppDrawer extends StatelessWidget {
     );
   }
 
-  // =====================================================
-  // Firebase 사용자 프로필
-  // =====================================================
-
   Widget _buildUserContent(
       BuildContext context,
       User user,
@@ -660,6 +617,7 @@ class AppDrawer extends StatelessWidget {
 
     return StreamBuilder<
         DocumentSnapshot<Map<String, dynamic>>>(
+      key: ValueKey(user.uid),
       stream: profileRef.snapshots(),
       builder: (context, snapshot) {
         final data = snapshot.data?.data();
@@ -697,10 +655,6 @@ class AppDrawer extends StatelessWidget {
       },
     );
   }
-
-  // =====================================================
-  // 전체 Drawer
-  // =====================================================
 
   @override
   Widget build(BuildContext context) {

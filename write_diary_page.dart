@@ -1,4 +1,3 @@
-
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -35,10 +34,9 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
 
   String _selectedStatus = '평온';
   bool _isSaving = false;
-
-  // =====================================================
-  // 라이트 모드 / 다크 모드
-  // =====================================================
+  bool _isEmotionPickerOpen = false;
+  String? _newDiaryId;
+  final String? _ownerUid = FirebaseAuth.instance.currentUser?.uid;
 
   bool get _isDark =>
       Theme.of(context).brightness == Brightness.dark;
@@ -62,10 +60,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
   Color get _borderColor => _isDark
       ? const Color(0xFF334155)
       : const Color(0xFFE2E8F0);
-
-  // =====================================================
-  // 감정 데이터
-  // =====================================================
 
   final List<Map<String, dynamic>> _statusOptions = [
     {
@@ -141,10 +135,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
           !_isSaving &&
           _controller.text.trim().isNotEmpty;
 
-  // =====================================================
-  // 초기화
-  // =====================================================
-
   @override
   void initState() {
     super.initState();
@@ -164,7 +154,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       _selectedStatus = widget.existingEmotion!;
     }
 
-    // 새 일기 작성 시 감정 선택창 표시
     if (widget.docId == null && widget.canEdit) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -186,10 +175,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
     super.dispose();
   }
 
-  // =====================================================
-  // 날짜 형식
-  // =====================================================
-
   String _formatDate(DateTime date) {
     const weekdays = [
       '월요일',
@@ -206,10 +191,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
         '${date.day}일 '
         '${weekdays[date.weekday - 1]}';
   }
-
-  // =====================================================
-  // 공통 카드 디자인
-  // =====================================================
 
   BoxDecoration _cardDecoration({
     double radius = 22,
@@ -234,227 +215,227 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
     );
   }
 
-  // =====================================================
-  // 감정 선택창
-  // =====================================================
-
   Future<void> _showEmotionPicker() async {
-    if (!widget.canEdit || _isSaving) return;
+    if (!mounted || !widget.canEdit || _isSaving || _isEmotionPickerOpen) {
+      return;
+    }
 
-    FocusScope.of(context).unfocus();
+    _isEmotionPickerOpen = true;
 
-    final selected = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (sheetContext) {
-        return Container(
-          height: MediaQuery.of(sheetContext).size.height *
-              0.72,
-          decoration: BoxDecoration(
-            color: _cardColor,
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(30),
-            ),
-          ),
-          child: SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(
-                22,
-                12,
-                22,
-                16,
+    try {
+      FocusScope.of(context).unfocus();
+
+      final selected = await showModalBottomSheet<String>(
+        context: context,
+        backgroundColor: Colors.transparent,
+        isScrollControlled: true,
+        builder: (sheetContext) {
+          return Container(
+            height: MediaQuery.of(sheetContext).size.height *
+                0.72,
+            decoration: BoxDecoration(
+              color: _cardColor,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(30),
               ),
-              child: Column(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: _borderColor,
-                      borderRadius: BorderRadius.circular(10),
+            ),
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  22,
+                  12,
+                  22,
+                  16,
+                ),
+                child: Column(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: _borderColor,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
                     ),
-                  ),
 
-                  const SizedBox(height: 22),
+                    const SizedBox(height: 22),
 
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '오늘의 마음 상태',
-                          style: TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: _textColor,
-                            letterSpacing: -0.5,
-                          ),
-                        ),
-                      ),
-
-                      IconButton(
-                        tooltip: '닫기',
-                        onPressed: () {
-                          Navigator.pop(sheetContext);
-                        },
-                        icon: Icon(
-                          Icons.close_rounded,
-                          color: _subColor,
-                          size: 23,
-                        ),
-                      ),
-                    ],
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  Expanded(
-                    child: GridView.builder(
-                      padding: const EdgeInsets.only(
-                        bottom: 10,
-                      ),
-                      gridDelegate:
-                      const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 3,
-                        mainAxisSpacing: 12,
-                        crossAxisSpacing: 12,
-                        childAspectRatio: 1.08,
-                      ),
-                      itemCount: _statusOptions.length,
-                      itemBuilder: (context, index) {
-                        final option = _statusOptions[index];
-
-                        final String label =
-                        option['label'] as String;
-
-                        final IconData icon =
-                        option['icon'] as IconData;
-
-                        final Color color =
-                        option['color'] as Color;
-
-                        final bool isSelected =
-                            _selectedStatus == label;
-
-                        return Material(
-                          color: Colors.transparent,
-                          borderRadius:
-                          BorderRadius.circular(18),
-                          child: InkWell(
-                            borderRadius:
-                            BorderRadius.circular(18),
-                            onTap: () {
-                              Navigator.pop(
-                                sheetContext,
-                                label,
-                              );
-                            },
-                            child: AnimatedContainer(
-                              duration: const Duration(
-                                milliseconds: 180,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isSelected
-                                    ? pointColor.withOpacity(
-                                  0.12,
-                                )
-                                    : _bgColor,
-                                borderRadius:
-                                BorderRadius.circular(18),
-                                border: Border.all(
-                                  color: isSelected
-                                      ? pointColor
-                                      : _borderColor,
-                                  width: isSelected ? 1.6 : 1,
-                                ),
-                              ),
-                              child: Stack(
-                                children: [
-                                  Center(
-                                    child: Column(
-                                      mainAxisSize:
-                                      MainAxisSize.min,
-                                      children: [
-                                        Container(
-                                          width: 43,
-                                          height: 43,
-                                          decoration:
-                                          BoxDecoration(
-                                            color: color
-                                                .withOpacity(
-                                              0.12,
-                                            ),
-                                            borderRadius:
-                                            BorderRadius
-                                                .circular(
-                                              14,
-                                            ),
-                                          ),
-                                          child: Icon(
-                                            icon,
-                                            color: color,
-                                            size: 27,
-                                          ),
-                                        ),
-
-                                        const SizedBox(
-                                          height: 9,
-                                        ),
-
-                                        Text(
-                                          label,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            color: _textColor,
-                                            fontWeight:
-                                            isSelected
-                                                ? FontWeight
-                                                .w800
-                                                : FontWeight
-                                                .w500,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-
-                                  if (isSelected)
-                                    const Positioned(
-                                      top: 8,
-                                      right: 8,
-                                      child: Icon(
-                                        Icons.check_circle,
-                                        color: pointColor,
-                                        size: 16,
-                                      ),
-                                    ),
-                                ],
-                              ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '오늘의 마음 상태',
+                            style: TextStyle(
+                              fontSize: 21,
+                              fontWeight: FontWeight.w800,
+                              color: _textColor,
+                              letterSpacing: -0.5,
                             ),
                           ),
-                        );
-                      },
+                        ),
+
+                        IconButton(
+                          tooltip: '닫기',
+                          onPressed: () {
+                            Navigator.pop(sheetContext);
+                          },
+                          icon: Icon(
+                            Icons.close_rounded,
+                            color: _subColor,
+                            size: 23,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+
+                    const SizedBox(height: 16),
+
+                    Expanded(
+                      child: GridView.builder(
+                        padding: const EdgeInsets.only(
+                          bottom: 10,
+                        ),
+                        gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          mainAxisSpacing: 12,
+                          crossAxisSpacing: 12,
+                          childAspectRatio: 1.08,
+                        ),
+                        itemCount: _statusOptions.length,
+                        itemBuilder: (context, index) {
+                          final option = _statusOptions[index];
+
+                          final String label =
+                          option['label'] as String;
+
+                          final IconData icon =
+                          option['icon'] as IconData;
+
+                          final Color color =
+                          option['color'] as Color;
+
+                          final bool isSelected =
+                              _selectedStatus == label;
+
+                          return Material(
+                            color: Colors.transparent,
+                            borderRadius:
+                            BorderRadius.circular(18),
+                            child: InkWell(
+                              borderRadius:
+                              BorderRadius.circular(18),
+                              onTap: () {
+                                Navigator.pop(
+                                  sheetContext,
+                                  label,
+                                );
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(
+                                  milliseconds: 180,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? pointColor.withOpacity(
+                                    0.12,
+                                  )
+                                      : _bgColor,
+                                  borderRadius:
+                                  BorderRadius.circular(18),
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? pointColor
+                                        : _borderColor,
+                                    width: isSelected ? 1.6 : 1,
+                                  ),
+                                ),
+                                child: Stack(
+                                  children: [
+                                    Center(
+                                      child: Column(
+                                        mainAxisSize:
+                                        MainAxisSize.min,
+                                        children: [
+                                          Container(
+                                            width: 43,
+                                            height: 43,
+                                            decoration:
+                                            BoxDecoration(
+                                              color: color
+                                                  .withOpacity(
+                                                0.12,
+                                              ),
+                                              borderRadius:
+                                              BorderRadius
+                                                  .circular(
+                                                14,
+                                              ),
+                                            ),
+                                            child: Icon(
+                                              icon,
+                                              color: color,
+                                              size: 27,
+                                            ),
+                                          ),
+
+                                          const SizedBox(
+                                            height: 9,
+                                          ),
+
+                                          Text(
+                                            label,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              color: _textColor,
+                                              fontWeight:
+                                              isSelected
+                                                  ? FontWeight
+                                                  .w800
+                                                  : FontWeight
+                                                  .w500,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+
+                                    if (isSelected)
+                                      const Positioned(
+                                        top: 8,
+                                        right: 8,
+                                        child: Icon(
+                                          Icons.check_circle,
+                                          color: pointColor,
+                                          size: 16,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
 
-    if (!mounted || selected == null) return;
+      if (!mounted || selected == null || _isSaving) return;
 
-    setState(() {
-      _selectedStatus = selected;
-    });
+      setState(() {
+        _selectedStatus = selected;
+      });
+    } finally {
+      _isEmotionPickerOpen = false;
+    }
   }
-
-  // =====================================================
-  // 메시지 표시
-  // =====================================================
 
   void _showMessage(
       String message, {
@@ -484,12 +465,8 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
     );
   }
 
-  // =====================================================
-  // Firebase 일기 저장
-  // =====================================================
-
   Future<void> _saveDiary() async {
-    if (!_canSave) return;
+    if (!mounted || !_canSave || _isEmotionPickerOpen) return;
 
     final user = FirebaseAuth.instance.currentUser;
 
@@ -498,6 +475,11 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
         '로그인이 필요합니다.',
         isError: true,
       );
+      return;
+    }
+
+    if (_ownerUid != null && _ownerUid != user.uid) {
+      _showMessage('로그인 상태가 변경되었습니다. 다시 열어주세요.', isError: true);
       return;
     }
 
@@ -519,9 +501,8 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
           .doc(user.uid)
           .collection('study_diaries');
 
-      final diaryRef = widget.docId != null
-          ? collection.doc(widget.docId)
-          : collection.doc();
+      final diaryId = widget.docId ?? (_newDiaryId ??= collection.doc().id);
+      final diaryRef = collection.doc(diaryId);
 
       final Map<String, dynamic> data = {
         'date': date,
@@ -529,7 +510,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
         'emotion': _selectedStatus,
       };
 
-      // 기존 일기 수정 시 연결된 세션 ID 보존
       if (widget.sessionId != null) {
         data['session_id'] = widget.sessionId;
       } else if (widget.docId == null) {
@@ -543,9 +523,16 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
 
       if (!mounted) return;
 
+      if (FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        _showMessage('로그인 상태가 변경되었습니다. 다시 열어주세요.', isError: true);
+        return;
+      }
+
       _showMessage('학습 일기가 저장되었습니다.');
 
-      Navigator.pop(context, true);
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.pop(context, true);
+      }
     } catch (e) {
       debugPrint('일기 저장 오류: $e');
 
@@ -563,10 +550,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       }
     }
   }
-
-  // =====================================================
-  // 상단 날짜 및 제목
-  // =====================================================
 
   Widget _buildHeader() {
     return Padding(
@@ -621,11 +604,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       ),
     );
   }
-
-  // =====================================================
-  // 감정 표시 카드
-  // =====================================================
-
 
   Widget _buildEmotionCard() {
     final Color color = _currentStatus['color'] as Color;
@@ -700,10 +678,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       ),
     );
   }
-
-  // =====================================================
-  // 일기 입력 카드
-  // =====================================================
 
   Widget _buildDiaryCard() {
     return Container(
@@ -838,10 +812,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
     );
   }
 
-  // =====================================================
-  // AI 피드백 안내 카드
-  // =====================================================
-
   Widget _buildAIInfoCard() {
     return Container(
       padding: const EdgeInsets.symmetric(
@@ -892,10 +862,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       ),
     );
   }
-
-  // =====================================================
-  // 저장 버튼
-  // =====================================================
 
   Widget _buildSaveButton() {
     return SizedBox(
@@ -950,10 +916,6 @@ class _WriteDiaryPageState extends State<WriteDiaryPage> {
       ),
     );
   }
-
-  // =====================================================
-  // 전체 화면
-  // =====================================================
 
   @override
   Widget build(BuildContext context) {
